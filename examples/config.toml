@@ -1,0 +1,39 @@
+# Cache-Meshy example configuration.
+# The installer copies this to /etc/cache-meshy/config.toml only when no
+# config exists yet. Updates never overwrite an existing config.
+
+# Transparent/forward HTTP proxy listener. Port 80 is used when a capable
+# router steers selected Microsoft TCP/80 traffic to this VM.
+proxy_listen = "0.0.0.0:80"
+
+# Health, status and explicit software downloads. Keep this on the LAN only.
+management_listen = "0.0.0.0:8080"
+
+cache_dir = "/var/lib/cache-meshy/cache"
+software_dir = "/var/lib/cache-meshy/software"
+catalog_path = "/etc/cache-meshy/software.toml"
+observation_log = "/var/log/cache-meshy/observations.jsonl"
+
+# Only these hosts can become cache candidates. Wildcards match subdomains,
+# not the apex domain.
+microsoft_hosts = [
+  "*.windowsupdate.com",
+  "*.delivery.mp.microsoft.com",
+  "dl.delivery.mp.microsoft.com",
+]
+
+# passthrough: unknown HTTP hosts are forwarded and logged, never cached.
+# reject: unknown HTTP hosts receive 403. Use reject only after phase-0 logs
+# prove the router steers nothing except intended Microsoft destinations.
+unknown_host_policy = "passthrough"
+upstream_timeout_seconds = 30
+
+[quotas]
+microsoft_bytes = 193273528320
+software_bytes = 64424509440
+total_bytes = 279172874240
+
+[background_downloads]
+max_concurrent = 2
+# 0 means no application-level limit. Router QoS remains authoritative.
+max_bytes_per_second = 0

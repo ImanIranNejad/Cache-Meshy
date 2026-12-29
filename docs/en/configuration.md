@@ -1,0 +1,34 @@
+# Configuration
+
+Main config: `/etc/cache-meshy/config.toml`  
+Software catalog: `/etc/cache-meshy/software.toml`
+
+Edit with any editor, validate, then restart:
+
+```bash
+sudo nano /etc/cache-meshy/config.toml
+sudo cache-meshy check-config
+sudo systemctl restart cache-meshy
+curl http://127.0.0.1:8080/healthz
+```
+
+Important fields:
+
+- `proxy_listen`: HTTP proxy listener, normally `0.0.0.0:80`.
+- `management_listen`: health/status/software listener, normally `0.0.0.0:8080`.
+- `cache_dir`: Microsoft object store.
+- `software_dir`: installer files, arranged as `<app>/<version>/<filename>`.
+- `catalog_path`: selected-software catalog.
+- `observation_log`: JSONL phase-0/proxy observations.
+- `microsoft_hosts`: exact hosts or `*.suffix` wildcard patterns. A wildcard
+  matches subdomains only, not the apex.
+- `unknown_host_policy`: `passthrough` forwards and logs unknown HTTP hosts
+  without caching; `reject` returns 403. Start with `passthrough` during
+  phase 0 unless the router is proven to steer only intended destinations.
+- `quotas`: Microsoft, software and total byte limits.
+- `background_downloads`: reserved limits for the future downloader. They do
+  not throttle client cache reads.
+
+Do not add general web domains to `microsoft_hosts`. Cache-Meshy is not a
+general web proxy and must not become an open proxy. Keep both listeners off
+the public internet.

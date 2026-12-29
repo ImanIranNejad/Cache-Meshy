@@ -1,0 +1,25 @@
+# Selected software catalog example.
+# Replace the placeholder values with real selected applications. A version
+# is served from:
+#   /var/lib/cache-meshy/software/<app-id>/<version>/<filename>
+# and downloaded from:
+#   http://<cache-vm>:8080/software/<app-id>/<version>/<filename>
+#
+# Live winget/Chocolatey discovery and downloading are not implemented yet;
+# this catalog is the verified local repository contract used by WinSetly or
+# the shop installer script.
+
+[[apps]]
+id = "example-app"
+name = "Example App"
+source = "winget"
+package_id = "Example.ExampleApp"
+silent_args = ["/S"]
+
+[[apps.versions]]
+version = "1.0.0"
+filename = "example-setup.exe"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+size_bytes = 0
+released_at = "2026-01-01"
+# source_url = "https://example.invalid/example-setup.exe"

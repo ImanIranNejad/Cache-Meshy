@@ -1,0 +1,75 @@
+# Cache-Meshy
+
+[فارسی](README.fa.md) · [English documentation](docs/en/index.md)
+
+Cache-Meshy is a small LAN cache for a computer shop. Version 1 focuses on:
+
+- Microsoft Windows Update and driver payloads delivered over HTTP.
+- A verified local repository for selected software installers.
+- No DNS takeover, no HTTPS interception, and no custom CA on customer PCs.
+
+Sony/PlayStation caching is intentionally deferred.
+
+## One-command install
+
+On a Debian or Ubuntu VM:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/install.sh | sudo bash
+```
+
+The installer is safe to rerun. It creates the `cache-meshy` system user,
+installs the binary and `systemd` service, creates config/data/log
+directories, and preserves existing config, catalog and cache data. It first
+tries a checksum-verified release binary; until a release exists, it builds
+from the GitHub source automatically.
+
+After installation:
+
+```bash
+systemctl status cache-meshy
+curl http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:8080/status
+```
+
+Config: `/etc/cache-meshy/config.toml`  
+Software catalog: `/etc/cache-meshy/software.toml`  
+Data: `/var/lib/cache-meshy`  
+Logs: `journalctl -u cache-meshy -f`
+
+## Important network reality
+
+The software repository and explicit LAN downloads work on a normal flat LAN,
+including when an ADSL modem is the DHCP server. Give the cache VM a DHCP
+reservation or a fixed IP outside the modem DHCP pool.
+
+Transparent Microsoft caching needs more than the VM: a capable router must
+steer only selected Microsoft TCP/80 traffic to Cache-Meshy with a correct
+return path and fail-open health check. A basic ADSL modem usually cannot do
+that safely. See [the router guide](docs/en/router.md) and
+[phase-0 test](docs/en/phase0.md).
+
+## Current status
+
+Implemented and tested locally:
+
+- HTTP forward/transparent-style proxy handling for GET/HEAD.
+- Microsoft host allowlist; unknown hosts pass through or are rejected by config.
+- Complete-object cache storage with metadata, range reads and quota pruning.
+- Simultaneous full-object fill coalescing: one upstream fill, followers wait
+  and then read the completed object.
+- Observation JSONL logs with signed-query redaction.
+- Software catalog schema, SHA-256/size verification, current+previous
+  retention logic and LAN file serving.
+- Health/status endpoints and CLI checks.
+- Idempotent Debian/Ubuntu installer with source-build fallback.
+
+Not yet implemented or not yet validated:
+
+- Live winget/Chocolatey discovery/downloading.
+- Streaming a partially filled object to followers.
+- Dashboard/Web UI and WinSetly discovery.
+- Real Windows Update/driver behavior on the shop router and PCs.
+- Sony/PlayStation caching.
+
+See [architecture and status](docs/en/architecture.md).

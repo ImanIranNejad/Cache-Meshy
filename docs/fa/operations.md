@@ -1,0 +1,60 @@
+# ‏نگهداری
+
+## ‏وضعیت و log
+
+```bash
+systemctl status cache-meshy
+curl http://127.0.0.1:8080/status
+sudo cache-meshy status
+journalctl -u cache-meshy -f
+sudo tail -f /var/log/cache-meshy/observations.jsonl
+```
+
+‏شمارنده‌های `status` با restart سرویس صفر می‌شوند. JSONL مشاهده رکورد
+‏ماندگار فاز صفر است؛ قبل از رشد بی‌حد، آن را rotate یا بایگانی کن.
+
+## ‏به‌روزرسانی
+
+‏installer را دوباره اجرا کن:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/install.sh | sudo bash
+```
+
+‏config، کاتالوگ و داده قبلی حفظ می‌شوند. سرویس restart و health-check می‌شود.
+
+## ‏حذف و برگشت
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/install.sh
+chmod +x install.sh
+sudo ./install.sh --uninstall          # نگه‌داشتن config و data
+sudo ./install.sh --uninstall --purge  # حذف config و data و log
+```
+
+‏برای برگشت شبکه، اول هدایت روتر را غیرفعال کن تا سیستم‌ها مستقیم بروند.
+‏بعد Cache-Meshy را متوقف یا حذف کن. با توقف سرویس مخزن نرم‌افزار هم متوقف
+‏می‌شود؛ تغییر DNS سیستم‌ها نباید لازم باشد.
+
+## ‏پشتیبان
+
+‏از این مسیرها پشتیبان بگیر:
+
+```text
+/etc/cache-meshy/config.toml
+/etc/cache-meshy/software.toml
+/var/lib/cache-meshy/software/
+```
+
+‏کش فایل‌های مایکروسافت در `/var/lib/cache-meshy/cache/` دوباره ساخته
+‏می‌شود و پشتیبان لازم ندارد. log مشاهده در فاز صفر ارزش نگه‌داشتن دارد.
+
+## ‏عیب‌یابی
+
+- ‏health داخل ماشین خراب است: اول `journalctl -u cache-meshy -n 100 --no-pager` و بعد `sudo cache-meshy check-config`.
+- ‏health داخل ماشین کار می‌کند ولی از LAN نه: فایروال ماشین، جدایی VLAN یا IP اشتباه.
+- ‏پورت 80 از قبل استفاده می‌شود: سرویس وب یا proxy دیگری گوش می‌دهد؛ آن را متوقف کن یا `proxy_listen` و مقصد هدایت روتر را با هم عوض کن.
+- ‏cache hit نیست: مطمئن شو درخواست به Cache-Meshy رسیده، میزبان در allowlist است، پاسخ اول کامل و `200` با `Content-Length` بوده و درخواست دوم همان مسیر نرمال‌شده را دارد.
+- ‏میزبان ناشناخته رد می‌شود: `unknown_host_policy` روی `reject` است؛ برای تشخیص به `passthrough` برگرد.
+- ‏دانلود کش را دور می‌زند: DNS دستی، DNS-over-HTTPS، IPv6، فایل HTTPS یا نبودن مقصد در address-list روتر.
+- ‏دیسک پر می‌شود: `cached_bytes` و quota و log مشاهده را بررسی کن؛ فایل pinned در پاک‌سازی quota رد می‌شود.

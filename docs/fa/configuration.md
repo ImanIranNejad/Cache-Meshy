@@ -1,0 +1,29 @@
+# ‏پیکربندی
+
+‏Config اصلی: ‏`/etc/cache-meshy/config.toml`  
+‏کاتالوگ نرم‌افزار: ‏`/etc/cache-meshy/software.toml`
+
+‏ویرایش کن، بررسی کن و بعد سرویس را restart کن:
+
+```bash
+sudo nano /etc/cache-meshy/config.toml
+sudo cache-meshy check-config
+sudo systemctl restart cache-meshy
+curl http://127.0.0.1:8080/healthz
+```
+
+‏فیلدهای مهم:
+
+- ‏`proxy_listen`: شنونده proxy HTTP، معمولاً `0.0.0.0:80`.
+- ‏`management_listen`: شنونده health و status و نرم‌افزار، معمولاً `0.0.0.0:8080`.
+- ‏`cache_dir`: محل فایل‌های کش مایکروسافت.
+- ‏`software_dir`: فایل‌های نصب‌کننده با ساختار `<app>/<version>/<filename>`.
+- ‏`catalog_path`: کاتالوگ نرم‌افزارهای منتخب.
+- ‏`observation_log`: log مشاهده فاز صفر و proxy به شکل JSONL.
+- ‏`microsoft_hosts`: میزبان دقیق یا الگوی `*.suffix`. wildcard فقط زیردامنه‌ها را می‌گیرد، نه خود دامنه اصلی را.
+- ‏`unknown_host_policy`: مقدار `passthrough` میزبان HTTP ناشناخته را بدون کش عبور و ثبت می‌کند؛ `reject` پاسخ 403 می‌دهد. در فاز صفر با `passthrough` شروع کن، مگر اینکه ثابت شده باشد روتر فقط مقصدهای intended را می‌فرستد.
+- ‏`quotas`: سقف بایت مایکروسافت، نرم‌افزار و کل داده.
+- ‏`background_downloads`: محدودیت رزروشده برای دانلودکننده آینده؛ سرعت خواندن مشتری از کش را کم نمی‌کند.
+
+‏دامنه‌های عمومی وب را به `microsoft_hosts` اضافه نکن. Cache-Meshy پروکسی
+‏عمومی وب نیست و نباید open proxy شود. هر دو شنونده را از اینترنت عمومی دور نگه دار.

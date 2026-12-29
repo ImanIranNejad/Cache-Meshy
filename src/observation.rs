@@ -1,0 +1,52 @@
+use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Observation {
+    pub timestamp: u64,
+    pub client: String,
+    pub method: String,
+    pub host: String,
+    pub path_and_query: String,
+    pub range: Option<String>,
+    pub cache_candidate: bool,
+    pub cache_result: String,
+    pub status: u16,
+    pub bytes_sent: u64,
+}
+
+pub struct ObservationLog {
+    path: std::path::PathBuf,
+    lock: Mutex<()>,
+}
+
+impl ObservationLog {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn append(&self, observation: &Observation) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(&serde_json::to_vec(observation).map_err(io::Error::other)?)?;
+        file.write_all(b"\n")
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}

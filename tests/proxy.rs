@@ -1,0 +1,129 @@
+use cache_meshy::config::{Config, UnknownHostPolicy};
+use cache_meshy::server::{accept_loop, AppState, ListenerKind};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+fn request(address: std::net::SocketAddr, text: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn microsoft_object_is_stored_then_served_from_cache_with_range() {
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-integration-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("software/example/1")).unwrap();
+    fs::write(root.join("software/example/1/setup.exe"), b"abc").unwrap();
+    fs::write(
+        root.join("software.toml"),
+        r#"
+[[apps]]
+id = "example"
+name = "Example"
+source = "winget"
+package_id = "Example.Example"
+silent_args = ["/S"]
+
+[[apps.versions]]
+version = "1"
+filename = "setup.exe"
+sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+size_bytes = 3
+released_at = "2026-01-01"
+"#,
+    )
+    .unwrap();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_requests = Arc::new(AtomicUsize::new(0));
+    let counter = upstream_requests.clone();
+    thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let mut stream = stream.unwrap();
+            counter.fetch_add(1, Ordering::Relaxed);
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123456789",
+                )
+                .unwrap();
+        }
+    });
+
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        microsoft_hosts: vec!["127.0.0.1".to_owned()],
+        unknown_host_policy: UnknownHostPolicy::Reject,
+        upstream_port,
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let proxy_state = state.clone();
+    thread::spawn(move || accept_loop(proxy, proxy_state, ListenerKind::Proxy));
+
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let management_address = management.local_addr().unwrap();
+    thread::spawn(move || accept_loop(management, state, ListenerKind::Management));
+
+    let first = request(
+        proxy_address,
+        "GET http://127.0.0.1/update.cab?sig=secret HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(first.contains("X-Cache: MISS"), "{first}");
+    assert!(first.ends_with("0123456789"), "{first}");
+
+    let second = request(
+        proxy_address,
+        "GET /update.cab?sig=different HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=2-5\r\n\r\n",
+    );
+    assert!(second.contains("206 Partial Content"), "{second}");
+    assert!(second.contains("X-Cache: HIT"), "{second}");
+    assert!(second.ends_with("2345"), "{second}");
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 1);
+
+    let rejected = request(
+        proxy_address,
+        "GET http://example.com/file HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    );
+    assert!(rejected.contains("403 Forbidden"), "{rejected}");
+
+    let health = request(
+        management_address,
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(health.ends_with("ok\n"), "{health}");
+
+    let software = request(
+        management_address,
+        "GET /software/example/1/setup.exe HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(software.ends_with("abc"), "{software}");
+
+    let log = fs::read_to_string(root.join("observations.jsonl")).unwrap();
+    assert!(log.contains("MISS-STORED"), "{log}");
+    assert!(log.contains("REDACTED"), "{log}");
+    assert!(!log.contains("secret"), "{log}");
+
+    fs::remove_dir_all(root).unwrap();
+}
