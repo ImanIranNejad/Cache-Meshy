@@ -1,7 +1,9 @@
 use crate::allowlist::{is_allowed, normalize_host};
 use crate::cache_key::{redacted_path_and_query, CacheKey};
 use crate::config::{Config, UnknownHostPolicy};
+use crate::metrics::{ActivityEvent, Metrics};
 use crate::observation::{Observation, ObservationLog};
+use crate::panel::PANEL_HTML;
 use crate::range::parse_range;
 use crate::software::{version_path, Catalog};
 use crate::store::{now, ObjectMeta, Store};
@@ -10,7 +12,6 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -26,27 +27,20 @@ pub struct AppState {
     pub store: Store,
     pub observations: ObservationLog,
     fills: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    pub requests: AtomicU64,
-    pub cache_hits: AtomicU64,
-    pub cache_misses: AtomicU64,
-    pub bytes_from_cache: AtomicU64,
-    pub bytes_from_upstream: AtomicU64,
+    pub metrics: Metrics,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
         let store = Store::new(config.cache_dir.clone());
         let observations = ObservationLog::new(config.observation_log.clone());
+        let metrics = Metrics::load(config.metrics_path.clone());
         Self {
             config,
             store,
             observations,
             fills: Mutex::new(HashMap::new()),
-            requests: AtomicU64::new(0),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
-            bytes_from_cache: AtomicU64::new(0),
-            bytes_from_upstream: AtomicU64::new(0),
+            metrics,
         }
     }
 
@@ -163,7 +157,21 @@ fn handle_connection(
     let Some(request) = read_request(&stream)? else {
         return Ok(());
     };
-    state.requests.fetch_add(1, Ordering::Relaxed);
+    // Panel/API/health polling must not make the service look busy; count
+    // proxy work and explicit software downloads as active use.
+    let _active = match kind {
+        ListenerKind::Management
+            if request
+                .target
+                .split('?')
+                .next()
+                .is_some_and(|path| path.starts_with("/software/")) =>
+        {
+            Some(state.metrics.active_management())
+        }
+        ListenerKind::Management => None,
+        ListenerKind::Proxy => Some(state.metrics.active_proxy()),
+    };
     match kind {
         ListenerKind::Management => handle_management(&mut stream, state, &request),
         ListenerKind::Proxy => handle_proxy(&mut stream, state, &request),
@@ -186,30 +194,49 @@ fn handle_management(
         .map(|_| ());
     }
     let path = request.target.split('?').next().unwrap_or("/");
+    if path == "/healthz" {
+        return send_text(stream, 200, "OK", "ok\n", &[]).map(|_| ());
+    }
+    if !authorized(state, request) {
+        return send_text(
+            stream,
+            401,
+            "Unauthorized",
+            "management token required\n",
+            &[("WWW-Authenticate", "Bearer")],
+        )
+        .map(|_| ());
+    }
     match path {
-        "/healthz" => send_text(stream, 200, "OK", "ok\n", &[]).map(|_| ()),
-        "/status" => {
-            let catalog = Catalog::load(&state.config.catalog_path).unwrap_or_default();
-            let body = serde_json::json!({
-                "service": "cache-meshy",
-                "version": env!("CARGO_PKG_VERSION"),
-                "requests": state.requests.load(Ordering::Relaxed),
-                "cache_hits": state.cache_hits.load(Ordering::Relaxed),
-                "cache_misses": state.cache_misses.load(Ordering::Relaxed),
-                "bytes_from_cache": state.bytes_from_cache.load(Ordering::Relaxed),
-                "bytes_from_upstream": state.bytes_from_upstream.load(Ordering::Relaxed),
-                "cached_objects": state.store.list().map(|v| v.len()).unwrap_or(0),
-                "cached_bytes": state.store.usage_bytes().unwrap_or(0),
-                "software_apps": catalog.apps.len(),
-                "microsoft_hosts": state.config.microsoft_hosts,
-            })
-            .to_string();
+        "/" | "/panel" => send_bytes(
+            stream,
+            200,
+            "OK",
+            PANEL_HTML.as_bytes(),
+            &[
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+                (
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:",
+                ),
+            ],
+            request.method == "HEAD",
+        )
+        .map(|_| ()),
+        "/status" | "/api/metrics" => {
+            let body = metrics_json(state).to_string();
             send_bytes(
                 stream,
                 200,
                 "OK",
                 body.as_bytes(),
-                &[("Content-Type", "application/json")],
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
                 request.method == "HEAD",
             )
             .map(|_| ())
@@ -217,6 +244,82 @@ fn handle_management(
         _ if path.starts_with("/software/") => serve_software(stream, state, request, path),
         _ => send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ()),
     }
+}
+
+fn authorized(state: &AppState, request: &Request) -> bool {
+    let Some(expected) = state.config.management_token.as_deref() else {
+        return true;
+    };
+    request.header("x-cache-meshy-token") == Some(expected)
+        || request
+            .header("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+            == Some(expected)
+}
+
+fn metrics_json(state: &AppState) -> serde_json::Value {
+    let snapshot = state.metrics.snapshot();
+    let catalog = Catalog::load(&state.config.catalog_path).unwrap_or_default();
+    let mut software_versions = 0_u64;
+    let mut software_files_present = 0_u64;
+    let mut software_stored_bytes = 0_u64;
+    for app in &catalog.apps {
+        for version in &app.versions {
+            software_versions += 1;
+            let path = version_path(&state.config.software_dir, app, version);
+            if let Ok(metadata) = fs::metadata(path) {
+                software_files_present += 1;
+                software_stored_bytes += metadata.len();
+            }
+        }
+    }
+    let cached_objects = state.store.list().map(|v| v.len()).unwrap_or(0);
+    let cached_bytes = state.store.usage_bytes().unwrap_or(0);
+    let mut value = serde_json::to_value(&snapshot).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.remove("hosts");
+        object.insert("service".to_owned(), serde_json::json!("cache-meshy"));
+        object.insert(
+            "version".to_owned(),
+            serde_json::json!(env!("CARGO_PKG_VERSION")),
+        );
+        object.insert("healthy".to_owned(), serde_json::json!(true));
+        object.insert(
+            "cached_objects".to_owned(),
+            serde_json::json!(cached_objects),
+        );
+        object.insert("cached_bytes".to_owned(), serde_json::json!(cached_bytes));
+        object.insert(
+            "software_apps".to_owned(),
+            serde_json::json!(catalog.apps.len()),
+        );
+        object.insert(
+            "software_versions".to_owned(),
+            serde_json::json!(software_versions),
+        );
+        object.insert(
+            "software_files_present".to_owned(),
+            serde_json::json!(software_files_present),
+        );
+        object.insert(
+            "software_stored_bytes".to_owned(),
+            serde_json::json!(software_stored_bytes),
+        );
+        object.insert(
+            "quotas".to_owned(),
+            serde_json::json!({
+                "microsoft_bytes": state.config.quotas.microsoft_bytes,
+                "software_bytes": state.config.quotas.software_bytes,
+                "total_bytes": state.config.quotas.total_bytes,
+            }),
+        );
+        // Backward-compatible names from the first /status response.
+        object.insert(
+            "requests".to_owned(),
+            serde_json::json!(snapshot.counters.total_requests),
+        );
+    }
+    value
 }
 
 fn serve_software(
@@ -232,17 +335,21 @@ fn serve_software(
     let catalog = match Catalog::load(&state.config.catalog_path) {
         Ok(catalog) => catalog,
         Err(error) => {
-            return send_text(stream, 500, "Internal Server Error", &error, &[]).map(|_| ())
+            record_software(state, stream, request, path, "SOFTWARE-ERROR", 500, 0);
+            return send_text(stream, 500, "Internal Server Error", &error, &[]).map(|_| ());
         }
     };
     let Some((app, version)) = catalog.find(parts[1], parts[2]) else {
+        record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
     };
     if version.filename != parts[3] {
+        record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
     }
     let file_path = version_path(&state.config.software_dir, app, version);
     if !file_path.exists() {
+        record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(
             stream,
             404,
@@ -252,7 +359,7 @@ fn serve_software(
         )
         .map(|_| ());
     }
-    serve_file(
+    let sent = serve_file(
         stream,
         &file_path,
         version.size_bytes,
@@ -260,8 +367,48 @@ fn serve_software(
         request.method == "HEAD",
         "application/octet-stream",
         "SOFTWARE",
-    )
-    .map(|_| ())
+    )?;
+    record_software(
+        state,
+        stream,
+        request,
+        path,
+        "SOFTWARE",
+        if request.header("range").is_some() {
+            206
+        } else {
+            200
+        },
+        sent,
+    );
+    Ok(())
+}
+
+fn record_software(
+    state: &AppState,
+    stream: &TcpStream,
+    request: &Request,
+    path: &str,
+    result: &str,
+    status: u16,
+    sent: u64,
+) {
+    state.metrics.record(
+        ActivityEvent {
+            timestamp: now(),
+            client: stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| "unknown".to_owned()),
+            method: request.method.clone(),
+            host: "software-repository".to_owned(),
+            path_and_query: redacted_path_and_query(path),
+            result: result.to_owned(),
+            status,
+            bytes_sent: sent,
+        },
+        false,
+    );
 }
 
 fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> io::Result<()> {
@@ -272,18 +419,31 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
     let (host, path) = match parse_proxy_target(request) {
         Ok(value) => value,
         Err(error) => {
-            return send_text(stream, 400, "Bad Request", &format!("{error}\n"), &[]).map(|_| ());
+            let sent = send_text(stream, 400, "Bad Request", &format!("{error}\n"), &[])?;
+            log(state, &client, request, "", "/", false, "ERROR", 400, sent);
+            return Ok(());
         }
     };
     if request.method != "GET" && request.method != "HEAD" {
-        return send_text(
+        let sent = send_text(
             stream,
             405,
             "Method Not Allowed",
             "only GET and HEAD\n",
             &[],
-        )
-        .map(|_| ());
+        )?;
+        log(
+            state,
+            &client,
+            request,
+            &host,
+            &path,
+            is_allowed(&state.config.microsoft_hosts, &host),
+            "REJECTED",
+            405,
+            sent,
+        );
+        return Ok(());
     }
     let candidate = is_allowed(&state.config.microsoft_hosts, &host);
     if !candidate && state.config.unknown_host_policy == UnknownHostPolicy::Reject {
@@ -297,8 +457,6 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
     let key = CacheKey::new("microsoft", &host, &path, None);
     if candidate && request.method == "GET" {
         if let Some(sent) = try_serve_cached(stream, state, request, &key)? {
-            state.cache_hits.fetch_add(1, Ordering::Relaxed);
-            state.bytes_from_cache.fetch_add(sent, Ordering::Relaxed);
             let _ = state.store.touch(&key);
             log(
                 state, &client, request, &host, &path, true, "HIT", 200, sent,
@@ -319,8 +477,6 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
     if candidate && request.method == "GET" {
         if let Some(sent) = try_serve_cached(stream, state, request, &key)? {
-            state.cache_hits.fetch_add(1, Ordering::Relaxed);
-            state.bytes_from_cache.fetch_add(sent, Ordering::Relaxed);
             log(
                 state, &client, request, &host, &path, true, "HIT", 200, sent,
             );
@@ -328,7 +484,6 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         }
     }
 
-    state.cache_misses.fetch_add(1, Ordering::Relaxed);
     match fetch_upstream(
         stream,
         state,
@@ -338,7 +493,6 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         candidate.then_some(&key),
     ) {
         Ok((status, sent, cached)) => {
-            state.bytes_from_upstream.fetch_add(sent, Ordering::Relaxed);
             log(
                 state,
                 &client,
@@ -770,6 +924,19 @@ fn log(
         status,
         bytes_sent: sent,
     };
+    state.metrics.record(
+        ActivityEvent {
+            timestamp: observation.timestamp,
+            client: observation.client.clone(),
+            method: observation.method.clone(),
+            host: observation.host.clone(),
+            path_and_query: observation.path_and_query.clone(),
+            result: observation.cache_result.clone(),
+            status: observation.status,
+            bytes_sent: observation.bytes_sent,
+        },
+        candidate,
+    );
     if let Err(error) = state.observations.append(&observation) {
         eprintln!("cannot write observation log: {error}");
     }

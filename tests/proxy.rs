@@ -70,6 +70,7 @@ released_at = "2026-01-01"
         software_dir: root.join("software"),
         catalog_path: root.join("software.toml"),
         observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
         microsoft_hosts: vec!["127.0.0.1".to_owned()],
         unknown_host_policy: UnknownHostPolicy::Reject,
         upstream_port,
@@ -120,10 +121,69 @@ released_at = "2026-01-01"
     );
     assert!(software.ends_with("abc"), "{software}");
 
+    let panel = request(
+        management_address,
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(panel.contains("200 OK"), "{panel}");
+    assert!(panel.contains("Cache-Meshy"), "{panel}");
+    assert!(panel.contains("/api/metrics"), "{panel}");
+    assert!(panel.contains("dir=\"rtl\""), "{panel}");
+
+    let metrics = request(
+        management_address,
+        "GET /api/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(metrics.contains("\"total_requests\":4"), "{metrics}");
+    assert!(metrics.contains("\"cache_candidates\":2"), "{metrics}");
+    assert!(metrics.contains("\"cache_hits\":1"), "{metrics}");
+    assert!(metrics.contains("\"cache_misses_stored\":1"), "{metrics}");
+    assert!(metrics.contains("\"rejected_requests\":1"), "{metrics}");
+    assert!(metrics.contains("\"bytes_from_cache\":4"), "{metrics}");
+    assert!(metrics.contains("\"bytes_from_upstream\":10"), "{metrics}");
+    assert!(metrics.contains("\"estimated_saved_bytes\":4"), "{metrics}");
+    assert!(metrics.contains("\"cached_bytes\":10"), "{metrics}");
+    assert!(metrics.contains("\"software_downloads\":1"), "{metrics}");
+    assert!(metrics.contains("\"software_stored_bytes\":3"), "{metrics}");
+    assert!(!metrics.contains("secret"), "{metrics}");
+    assert!(root.join("metrics.json").exists());
+
     let log = fs::read_to_string(root.join("observations.jsonl")).unwrap();
     assert!(log.contains("MISS-STORED"), "{log}");
     assert!(log.contains("REDACTED"), "{log}");
     assert!(!log.contains("secret"), "{log}");
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn management_token_protects_panel_and_metrics_but_not_health() {
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-auth-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        management_token: Some("test-token".to_owned()),
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = management.local_addr().unwrap();
+    thread::spawn(move || accept_loop(management, state, ListenerKind::Management));
+
+    let health = request(address, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(health.contains("200 OK"), "{health}");
+    let denied = request(address, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(denied.contains("401 Unauthorized"), "{denied}");
+    let allowed = request(
+        address,
+        "GET /api/metrics HTTP/1.1\r\nHost: localhost\r\nX-Cache-Meshy-Token: test-token\r\n\r\n",
+    );
+    assert!(allowed.contains("200 OK"), "{allowed}");
+    assert!(allowed.contains("\"service\":\"cache-meshy\""), "{allowed}");
+    let _ = fs::remove_dir_all(root);
 }

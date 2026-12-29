@@ -15,11 +15,14 @@ curl http://127.0.0.1:8080/healthz
 Important fields:
 
 - `proxy_listen`: HTTP proxy listener, normally `0.0.0.0:80`.
-- `management_listen`: health/status/software listener, normally `0.0.0.0:8080`.
+- `management_listen`: panel/health/metrics/software listener, normally `0.0.0.0:8080`.
 - `cache_dir`: Microsoft object store.
 - `software_dir`: installer files, arranged as `<app>/<version>/<filename>`.
 - `catalog_path`: selected-software catalog.
 - `observation_log`: JSONL phase-0/proxy observations.
+- `metrics_path`: durable cumulative counters, host totals and recent events.
+- `management_token`: optional token for the panel, metrics API and software
+  downloads. `/healthz` remains open. Keep 8080 LAN-only even with a token.
 - `microsoft_hosts`: exact hosts or `*.suffix` wildcard patterns. A wildcard
   matches subdomains only, not the apex.
 - `unknown_host_policy`: `passthrough` forwards and logs unknown HTTP hosts

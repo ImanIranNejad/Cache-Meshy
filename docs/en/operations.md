@@ -4,13 +4,15 @@
 
 ```bash
 systemctl status cache-meshy
-curl http://127.0.0.1:8080/status
+curl http://127.0.0.1:8080/api/metrics
 sudo cache-meshy status
 journalctl -u cache-meshy -f
 sudo tail -f /var/log/cache-meshy/observations.jsonl
 ```
 
-`status` counters reset when the service restarts. Observation JSONL is the
+The monitoring panel is at `http://<cache-vm-ip>:8080/`; see
+[monitoring](monitoring.md) for metric meanings. Cumulative counters survive
+restarts in `/var/lib/cache-meshy/metrics.json`. Observation JSONL is the
 durable phase-0 record; rotate or archive it before it grows without bound.
 
 ## Update
@@ -45,6 +47,7 @@ Back up these paths:
 /etc/cache-meshy/config.toml
 /etc/cache-meshy/software.toml
 /var/lib/cache-meshy/software/
+/var/lib/cache-meshy/metrics.json
 ```
 
 The Microsoft object cache under `/var/lib/cache-meshy/cache/` can be rebuilt
@@ -55,6 +58,8 @@ and does not need backup. Observation logs are worth keeping during phase 0.
 - Health fails locally: `journalctl -u cache-meshy -n 100 --no-pager`, then
   `sudo cache-meshy check-config`.
 - Health works locally, not from LAN: VM firewall, VLAN separation, wrong IP.
+- Panel page loads but data does not: check `/api/metrics`; `401` means the
+  optional `management_token` is set and the token is missing or wrong.
 - Port 80 already in use: another web/proxy service is listening; stop it or
   change `proxy_listen` and the router steering target together.
 - No cache hits: confirm the request reached Cache-Meshy, the host is

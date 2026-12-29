@@ -157,6 +157,7 @@ cache_dir = "/var/lib/cache-meshy/cache"
 software_dir = "/var/lib/cache-meshy/software"
 catalog_path = "/etc/cache-meshy/software.toml"
 observation_log = "/var/log/cache-meshy/observations.jsonl"
+metrics_path = "/var/lib/cache-meshy/metrics.json"
 microsoft_hosts = [
   "*.windowsupdate.com",
   "*.delivery.mp.microsoft.com",
@@ -406,6 +407,10 @@ main() {
   log "  Data:    $DATA_DIR"
   log "  Logs:    journalctl -u cache-meshy -f"
   log "  Health:  curl http://127.0.0.1:$(management_port)/healthz"
+  log "  Panel:   http://<cache-vm-ip>:$(management_port)/"
+  log "           (on this VM: http://127.0.0.1:$(management_port)/)"
+  log "  Metrics: curl http://127.0.0.1:$(management_port)/api/metrics"
+  log "  Keep TCP $(management_port) on a trusted LAN only; do not expose it to the internet."
   log ""
   log "Next router step: reserve a fixed IP for this VM. Transparent Microsoft"
   log "caching also needs a capable router to steer only selected Microsoft"

@@ -6,6 +6,7 @@
 - ‏[حالت‌های کش مایکروسافت](microsoft-cache.md)
 - ‏[راهنمای روتر](router.md)
 - ‏[تست فاز صفر](phase0.md)
+- ‏[پنل مانیتورینگ](monitoring.md)
 - ‏[نگهداری، پشتیبان، برگشت و عیب‌یابی](operations.md)
 - ‏[مرزهای امنیتی](security.md)
 - ‏[معماری و وضعیت](architecture.md)

@@ -1,7 +1,9 @@
 pub mod allowlist;
 pub mod cache_key;
 pub mod config;
+pub mod metrics;
 pub mod observation;
+pub mod panel;
 pub mod range;
 pub mod server;
 pub mod software;

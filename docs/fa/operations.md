@@ -4,14 +4,16 @@
 
 ```bash
 systemctl status cache-meshy
-curl http://127.0.0.1:8080/status
+curl http://127.0.0.1:8080/api/metrics
 sudo cache-meshy status
 journalctl -u cache-meshy -f
 sudo tail -f /var/log/cache-meshy/observations.jsonl
 ```
 
-‏شمارنده‌های `status` با restart سرویس صفر می‌شوند. JSONL مشاهده رکورد
-‏ماندگار فاز صفر است؛ قبل از رشد بی‌حد، آن را rotate یا بایگانی کن.
+‏پنل مانیتورینگ در `http://<cache-vm-ip>:8080/` است؛ معنی عددها در
+‏[راهنمای مانیتورینگ](monitoring.md) آمده است. شمارنده‌های تجمعی در
+‏`/var/lib/cache-meshy/metrics.json` بعد از restart هم می‌مانند. JSONL مشاهده
+‏رکورد ماندگار فاز صفر است؛ قبل از رشد بی‌حد، آن را rotate یا بایگانی کن.
 
 ## ‏به‌روزرسانی
 
@@ -44,6 +46,7 @@ sudo ./install.sh --uninstall --purge  # حذف config و data و log
 /etc/cache-meshy/config.toml
 /etc/cache-meshy/software.toml
 /var/lib/cache-meshy/software/
+/var/lib/cache-meshy/metrics.json
 ```
 
 ‏کش فایل‌های مایکروسافت در `/var/lib/cache-meshy/cache/` دوباره ساخته
@@ -53,6 +56,8 @@ sudo ./install.sh --uninstall --purge  # حذف config و data و log
 
 - ‏health داخل ماشین خراب است: اول `journalctl -u cache-meshy -n 100 --no-pager` و بعد `sudo cache-meshy check-config`.
 - ‏health داخل ماشین کار می‌کند ولی از LAN نه: فایروال ماشین، جدایی VLAN یا IP اشتباه.
+- ‏صفحه پنل باز می‌شود ولی داده نمی‌آید: `/api/metrics` را بررسی کن؛ پاسخ `401`
+  ‏یعنی `management_token` اختیاری تنظیم شده و توکن نیست یا اشتباه است.
 - ‏پورت 80 از قبل استفاده می‌شود: سرویس وب یا proxy دیگری گوش می‌دهد؛ آن را متوقف کن یا `proxy_listen` و مقصد هدایت روتر را با هم عوض کن.
 - ‏cache hit نیست: مطمئن شو درخواست به Cache-Meshy رسیده، میزبان در allowlist است، پاسخ اول کامل و `200` با `Content-Length` بوده و درخواست دوم همان مسیر نرمال‌شده را دارد.
 - ‏میزبان ناشناخته رد می‌شود: `unknown_host_policy` روی `reject` است؛ برای تشخیص به `passthrough` برگرد.

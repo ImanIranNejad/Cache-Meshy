@@ -15,11 +15,14 @@ curl http://127.0.0.1:8080/healthz
 ‏فیلدهای مهم:
 
 - ‏`proxy_listen`: شنونده proxy HTTP، معمولاً `0.0.0.0:80`.
-- ‏`management_listen`: شنونده health و status و نرم‌افزار، معمولاً `0.0.0.0:8080`.
+- ‏`management_listen`: شنونده پنل و health و metrics و نرم‌افزار، معمولاً `0.0.0.0:8080`.
 - ‏`cache_dir`: محل فایل‌های کش مایکروسافت.
 - ‏`software_dir`: فایل‌های نصب‌کننده با ساختار `<app>/<version>/<filename>`.
 - ‏`catalog_path`: کاتالوگ نرم‌افزارهای منتخب.
 - ‏`observation_log`: log مشاهده فاز صفر و proxy به شکل JSONL.
+- ‏`metrics_path`: شمارنده‌های تجمعی ماندگار، جمع میزبان‌ها و رویدادهای اخیر.
+- ‏`management_token`: توکن اختیاری پنل، API metrics و دانلود نرم‌افزار.
+  ‏`/healthz` باز می‌ماند. حتی با توکن هم 8080 را فقط روی LAN نگه دار.
 - ‏`microsoft_hosts`: میزبان دقیق یا الگوی `*.suffix`. wildcard فقط زیردامنه‌ها را می‌گیرد، نه خود دامنه اصلی را.
 - ‏`unknown_host_policy`: مقدار `passthrough` میزبان HTTP ناشناخته را بدون کش عبور و ثبت می‌کند؛ `reject` پاسخ 403 می‌دهد. در فاز صفر با `passthrough` شروع کن، مگر اینکه ثابت شده باشد روتر فقط مقصدهای intended را می‌فرستد.
 - ‏`quotas`: سقف بایت مایکروسافت، نرم‌افزار و کل داده.

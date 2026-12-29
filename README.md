@@ -29,8 +29,13 @@ After installation:
 ```bash
 systemctl status cache-meshy
 curl http://127.0.0.1:8080/healthz
-curl http://127.0.0.1:8080/status
+curl http://127.0.0.1:8080/api/metrics
 ```
+
+Monitoring panel: `http://<cache-vm-ip>:8080/` — live use, HIT/MISS, bytes
+cached/served/fetched, storage, top hosts and recent activity in Persian or
+English, dark or light. See [monitoring](docs/en/monitoring.md). Keep port
+8080 on a trusted LAN only.
 
 Config: `/etc/cache-meshy/config.toml`  
 Software catalog: `/etc/cache-meshy/software.toml`  
@@ -61,14 +66,15 @@ Implemented and tested locally:
 - Observation JSONL logs with signed-query redaction.
 - Software catalog schema, SHA-256/size verification, current+previous
   retention logic and LAN file serving.
-- Health/status endpoints and CLI checks.
+- Embedded FA/EN dark/light monitoring panel, durable metrics API,
+  health/status endpoints and CLI checks.
 - Idempotent Debian/Ubuntu installer with source-build fallback.
 
 Not yet implemented or not yet validated:
 
 - Live winget/Chocolatey discovery/downloading.
 - Streaming a partially filled object to followers.
-- Dashboard/Web UI and WinSetly discovery.
+- WinSetly discovery.
 - Real Windows Update/driver behavior on the shop router and PCs.
 - Sony/PlayStation caching.
 

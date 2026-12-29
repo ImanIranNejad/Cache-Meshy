@@ -11,13 +11,15 @@ Cache-Meshy is a single Rust crate with small modules:
 - `server`: threaded HTTP proxy and management listeners.
 - `software`: catalog validation, hash verification and retention.
 - `observation`: append-only JSONL request observations with query redaction.
+- `metrics`: durable cumulative counters, host totals and recent events.
+- `panel`: embedded FA/EN dark/light monitoring page.
 
 ## Implemented
 
 - GET/HEAD HTTP proxy, absolute-form and origin-form.
 - Unknown-host passthrough/reject policy.
 - Complete-object Microsoft caching, Range hits, simultaneous fill coalescing.
-- Health/status, software LAN serving, CLI checks.
+- Monitoring panel/API, health/status, software LAN serving, CLI checks.
 - Debian/Ubuntu one-command installer with verified-release preference and
   source-build fallback.
 
@@ -26,7 +28,7 @@ Cache-Meshy is a single Rust crate with small modules:
 - Partial-object streaming while the first download is still filling.
 - Sparse/block-map storage.
 - Live winget/Chocolatey discovery and scheduled downloading.
-- Dashboard/Web UI, authentication and WinSetly discovery.
+- WinSetly discovery.
 - Sony/PlayStation support.
 
 ## Not yet validated

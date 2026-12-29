@@ -6,6 +6,7 @@
 - [Microsoft cache modes](microsoft-cache.md)
 - [Router guide](router.md)
 - [Phase-0 test](phase0.md)
+- [Monitoring panel](monitoring.md)
 - [Operations, backup, rollback and troubleshooting](operations.md)
 - [Security boundaries](security.md)
 - [Architecture and status](architecture.md)

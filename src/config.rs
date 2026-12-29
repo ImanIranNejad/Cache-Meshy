@@ -51,6 +51,9 @@ pub struct Config {
     pub software_dir: PathBuf,
     pub catalog_path: PathBuf,
     pub observation_log: PathBuf,
+    pub metrics_path: PathBuf,
+    #[serde(default)]
+    pub management_token: Option<String>,
     pub microsoft_hosts: Vec<String>,
     pub unknown_host_policy: UnknownHostPolicy,
     pub upstream_timeout_seconds: u64,
@@ -69,6 +72,8 @@ impl Default for Config {
             software_dir: PathBuf::from("/var/lib/cache-meshy/software"),
             catalog_path: PathBuf::from("/etc/cache-meshy/software.toml"),
             observation_log: PathBuf::from("/var/log/cache-meshy/observations.jsonl"),
+            metrics_path: PathBuf::from("/var/lib/cache-meshy/metrics.json"),
+            management_token: None,
             microsoft_hosts: vec![
                 "*.windowsupdate.com".to_owned(),
                 "*.delivery.mp.microsoft.com".to_owned(),
@@ -113,6 +118,13 @@ impl Config {
         }
         if self.background_downloads.max_concurrent == 0 {
             return Err("background_downloads.max_concurrent must be greater than zero".to_owned());
+        }
+        if self
+            .management_token
+            .as_deref()
+            .is_some_and(|token| token.trim().is_empty())
+        {
+            return Err("management_token must not be empty".to_owned());
         }
         if self.upstream_timeout_seconds == 0 {
             return Err("upstream_timeout_seconds must be greater than zero".to_owned());

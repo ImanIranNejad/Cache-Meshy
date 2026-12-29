@@ -1,0 +1,75 @@
+# Monitoring panel
+
+Open the panel from a trusted LAN computer:
+
+```text
+http://<cache-vm-ip>:8080/
+```
+
+`/panel` is an alias. The panel is embedded in Cache-Meshy; there is no
+separate web server or frontend build. It refreshes every 5 seconds and has
+Persian/English and dark/light toggles. The JSON API used by the panel is:
+
+```bash
+curl http://<cache-vm-ip>:8080/api/metrics
+# /status returns the same JSON for compatibility
+curl http://<cache-vm-ip>:8080/status
+```
+
+## What the numbers mean
+
+- **Active requests:** proxy and management connections being handled now.
+  A non-zero proxy count means the cache is in use at this moment.
+- **Total requests / cache candidates:** completed proxy and software-download
+  events; candidates are requests to allowlisted Microsoft hosts. Panel and
+  health-check polling are not counted as cache use.
+- **HIT / MISS / hit rate:** HIT bytes came from the local cache. MISS means an
+  allowlisted Microsoft request had to go upstream; `MISS-STORED` also saved
+  the complete object for later.
+- **Served from cache:** bytes sent to clients from stored Microsoft objects.
+  This is also the estimated internet saving, because those bytes did not need
+  to be downloaded again.
+- **Fetched from internet:** bytes sent to clients after an upstream fetch,
+  including pass-through traffic.
+- **Pass-through / rejected / errors:** unknown hosts forwarded without
+  caching, requests refused by policy, and upstream/proxy failures.
+- **Stored in cache:** current Microsoft object bytes and object count on disk,
+  compared with the configured Microsoft quota.
+- **Software repository:** catalog apps/versions, installer files actually
+  present, their stored bytes, completed software downloads and bytes served.
+- **Total served locally:** Microsoft cache HIT bytes plus software-repository
+  bytes.
+- **Top hosts and recent activity:** aggregate host traffic and the latest
+  redacted events. Signed query values are never shown.
+
+Cumulative counters, host totals and the latest 50 events are stored in
+`metrics_path` (default `/var/lib/cache-meshy/metrics.json`) and survive service
+restarts. Uptime and active-request counts are session-only. Stored cache and
+software totals are read from disk/catalog each time the API is called.
+
+## Security
+
+The panel is read-only, but it reveals client addresses, hosts, paths with
+signed values redacted, and traffic volumes. Keep TCP 8080 on a trusted
+admin/shop LAN only. Never port-forward it to the internet and do not expose
+it to an untrusted customer network.
+
+For an extra layer, set `management_token` in
+`/etc/cache-meshy/config.toml`, restart the service, and enter the token when
+the panel asks. The token also protects `/api/metrics`, `/status` and software
+downloads; `/healthz` stays open for router/installer health checks. API
+clients can send `X-Cache-Meshy-Token: <token>` or
+`Authorization: Bearer <token>`.
+
+## If the panel does not load
+
+1. On the VM, check `systemctl status cache-meshy` and
+   `curl http://127.0.0.1:8080/healthz`.
+2. From the LAN computer, confirm the VM IP and test
+   `curl http://<cache-vm-ip>:8080/healthz`.
+3. Check VM firewall/UFW, VLAN separation and whether the browser is using a
+   proxy. Allow TCP 8080 only from trusted LAN addresses.
+4. If the page loads but data does not, open `/api/metrics` directly. A `401`
+   means `management_token` is set and the entered token is missing/wrong.
+5. Check `journalctl -u cache-meshy -n 100 --no-pager` and
+   `sudo cache-meshy check-config`.

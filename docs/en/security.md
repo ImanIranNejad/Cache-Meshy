@@ -10,6 +10,9 @@
   and size before adding a version, and verify again on the client before
   silent installation.
 - Restrict management TCP 8080 to trusted LAN/admin addresses where possible.
+  The read-only panel reveals traffic metadata; never expose it to the
+  internet or an untrusted customer network. Optional `management_token`
+  protects the panel/API/software downloads, while `/healthz` stays open.
 - The service runs as a dedicated system user with systemd hardening and only
   the capability needed to bind port 80.
 - Router steering must exclude the cache VM itself and fail open when health

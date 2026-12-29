@@ -27,7 +27,7 @@ What it does:
 7. Installs `/usr/local/bin/cache-meshy`.
 8. Writes config/catalog only when they do not already exist.
 9. Installs, enables and restarts `cache-meshy.service`.
-10. Waits for `GET /healthz` and prints paths and the next router step.
+10. Waits for `GET /healthz` and prints the panel URL, paths and next router step.
 
 Rerunning the same command updates the binary/service and preserves config,
 catalog and cache data.
@@ -56,12 +56,13 @@ change firewall rules.
 ```bash
 systemctl status cache-meshy
 curl http://127.0.0.1:8080/healthz
-curl http://127.0.0.1:8080/status
+curl http://127.0.0.1:8080/api/metrics
 sudo cache-meshy check-config
 sudo cache-meshy status
 journalctl -u cache-meshy -n 100 --no-pager
 ```
 
-From another LAN PC, replace `127.0.0.1` with the VM fixed IP. If health works
+Open `http://<cache-vm-ip>:8080/` for the monitoring panel. From another LAN
+PC, replace `127.0.0.1` with the VM fixed IP. If health works
 locally but not from the LAN, check the VM firewall and whether the PCs are on
 the same LAN/VLAN.

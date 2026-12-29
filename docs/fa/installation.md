@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/inst
 7. ‏`/usr/local/bin/cache-meshy` را نصب می‌کند.
 8. ‏config و کاتالوگ را فقط وقتی می‌نویسد که از قبل وجود نداشته باشند.
 9. ‏سرویس `cache-meshy.service` را نصب، فعال و restart می‌کند.
-10. ‏منتظر پاسخ `GET /healthz` می‌ماند و مسیرها و قدم بعدی روتر را چاپ می‌کند.
+10. ‏منتظر پاسخ `GET /healthz` می‌ماند و آدرس پنل، مسیرها و قدم بعدی روتر را چاپ می‌کند.
 
 ‏اجرای دوباره همین فرمان باینری و سرویس را به‌روز می‌کند و config، کاتالوگ و
 ‏داده کش را نگه می‌دارد.
@@ -56,12 +56,13 @@ sudo ./install.sh --uninstall --purge
 ```bash
 systemctl status cache-meshy
 curl http://127.0.0.1:8080/healthz
-curl http://127.0.0.1:8080/status
+curl http://127.0.0.1:8080/api/metrics
 sudo cache-meshy check-config
 sudo cache-meshy status
 journalctl -u cache-meshy -n 100 --no-pager
 ```
 
-‏از یک سیستم دیگر داخل LAN، به جای `127.0.0.1` IP ثابت ماشین کش را بگذار.
+‏پنل مانیتورینگ در `http://<cache-vm-ip>:8080/` است. از یک سیستم دیگر داخل
+‏LAN، به جای `127.0.0.1` IP ثابت ماشین کش را بگذار.
 ‏اگر health داخل خود ماشین کار می‌کند ولی از LAN نه، فایروال ماشین و جدا بودن
 ‏VLANها را بررسی کن.

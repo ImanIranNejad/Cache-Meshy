@@ -6,13 +6,18 @@
 # router steers selected Microsoft TCP/80 traffic to this VM.
 proxy_listen = "0.0.0.0:80"
 
-# Health, status and explicit software downloads. Keep this on the LAN only.
+# Web panel, health, metrics API and explicit software downloads.
+# Keep this on a trusted LAN only; never expose it to the internet.
 management_listen = "0.0.0.0:8080"
 
 cache_dir = "/var/lib/cache-meshy/cache"
 software_dir = "/var/lib/cache-meshy/software"
 catalog_path = "/etc/cache-meshy/software.toml"
 observation_log = "/var/log/cache-meshy/observations.jsonl"
+metrics_path = "/var/lib/cache-meshy/metrics.json"
+# Optional. When set, the panel/API/software downloads require this token.
+# Keep the management listener on a trusted LAN even when a token is set.
+# management_token = "change-me"
 
 # Only these hosts can become cache candidates. Wildcards match subdomains,
 # not the apex domain.
