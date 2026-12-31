@@ -22,6 +22,17 @@ Simultaneous requests for the same complete object are coalesced: one fill
 downloads upstream and followers wait, then read the completed object.
 Streaming from a partially filled object is not implemented yet.
 
+## Integrity
+
+Objects live under `cache_dir/objects/<shard>/<key>.bin` with a `<key>.json`
+metadata sidecar; downloads land in `cache_dir/tmp/*.part` first. A complete
+download is SHA-256 hashed before commit and the digest is stored in the
+metadata. Every HIT re-verifies length and SHA-256 of the whole object before
+serving (Range included); a mismatch quarantines the object under
+`cache_dir/quarantine/` and refetches upstream, so corrupt bytes are never
+served. Legacy objects without a digest are hashed and backfilled on first
+use. Windows also verifies signed update/driver packages itself.
+
 ## Limits
 
 - GET and HEAD only; request bodies and CONNECT/HTTPS interception are rejected.

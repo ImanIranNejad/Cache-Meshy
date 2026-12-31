@@ -200,11 +200,153 @@ fn management_token_protects_panel_and_metrics_but_not_health() {
     assert!(health.contains("200 OK"), "{health}");
     let denied = request(address, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(denied.contains("401 Unauthorized"), "{denied}");
+    let denied_control = request(
+        address,
+        "POST /api/cache/clear HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{\"confirm\":true}",
+    );
+    assert!(
+        denied_control.contains("401 Unauthorized"),
+        "{denied_control}"
+    );
     let allowed = request(
         address,
         "GET /api/metrics HTTP/1.1\r\nHost: localhost\r\nX-Cache-Meshy-Token: test-token\r\n\r\n",
     );
     assert!(allowed.contains("200 OK"), "{allowed}");
     assert!(allowed.contains("\"service\":\"cache-meshy\""), "{allowed}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn corrupt_object_is_never_served_and_control_api_works() {
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-control-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_requests = Arc::new(AtomicUsize::new(0));
+    let counter = upstream_requests.clone();
+    thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let mut stream = stream.unwrap();
+            counter.fetch_add(1, Ordering::Relaxed);
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                )
+                .unwrap();
+        }
+    });
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        microsoft_hosts: vec!["127.0.0.1".to_owned()],
+        unknown_host_policy: UnknownHostPolicy::Reject,
+        upstream_port,
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let proxy_state = state.clone();
+    thread::spawn(move || accept_loop(proxy, proxy_state, ListenerKind::Proxy));
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let management_address = management.local_addr().unwrap();
+    thread::spawn(move || accept_loop(management, state, ListenerKind::Management));
+
+    let get = |address, target: &str| {
+        request(
+            address,
+            &format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        )
+    };
+    let post = |target: &str, body: &str| {
+        request(
+            management_address,
+            &format!(
+                "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+
+    assert!(get(proxy_address, "/driver.cab").contains("X-Cache: MISS"));
+    assert!(get(proxy_address, "/driver.cab").contains("X-Cache: HIT"));
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 1);
+
+    // Inventory exposes the stored object with its recorded hash.
+    let inventory = get(management_address, "/api/cache");
+    assert!(inventory.contains("\"total_objects\":1"), "{inventory}");
+    assert!(
+        inventory.contains("\"integrity\":\"hash-recorded\""),
+        "{inventory}"
+    );
+    let key_start = inventory.find("\"key\":\"").unwrap() + 7;
+    let key = &inventory[key_start..key_start + 64];
+
+    // Pin + verify through the control API.
+    let pinned = post(&format!("/api/cache/{key}/pin"), "{\"pinned\":true}");
+    assert!(pinned.contains("\"pinned\":true"), "{pinned}");
+    let verified = post(&format!("/api/cache/{key}/verify"), "{}");
+    assert!(
+        verified.contains("\"integrity\":\"verified\""),
+        "{verified}"
+    );
+    // Invalid keys cannot traverse paths.
+    let bad_key = post("/api/cache/../../etc/verify", "{}");
+    assert!(
+        bad_key.contains("400") || bad_key.contains("404"),
+        "{bad_key}"
+    );
+
+    // Corrupt the stored bytes: the next request must refetch upstream
+    // and serve the correct bytes, never the corrupt ones.
+    let objects_dir = root.join("cache/objects");
+    let shard = fs::read_dir(&objects_dir).unwrap().next().unwrap().unwrap();
+    let bin = fs::read_dir(shard.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| e.path().extension().is_some_and(|x| x == "bin"))
+        .unwrap()
+        .path();
+    fs::write(&bin, b"012345678X").unwrap();
+    let refetched = get(proxy_address, "/driver.cab");
+    assert!(refetched.contains("X-Cache: MISS"), "{refetched}");
+    assert!(refetched.ends_with("0123456789"), "{refetched}");
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 2);
+    assert!(root.join("cache/quarantine").exists());
+    assert!(get(proxy_address, "/driver.cab").contains("X-Cache: HIT"));
+
+    // Pause bypasses the cache entirely; resume restores HITs.
+    assert!(post("/api/cache/pause", "{}").contains("\"cache_paused\":true"));
+    let paused = get(proxy_address, "/driver.cab");
+    assert!(paused.contains("X-Cache: PASSTHROUGH"), "{paused}");
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 3);
+    assert!(post("/api/cache/resume", "{}").contains("\"cache_paused\":false"));
+    assert!(get(proxy_address, "/driver.cab").contains("X-Cache: HIT"));
+
+    // Clear requires explicit confirmation.
+    let unconfirmed = post("/api/cache/clear", "{}");
+    assert!(unconfirmed.contains("400"), "{unconfirmed}");
+    let cleared = post("/api/cache/clear", "{\"confirm\":true}");
+    assert!(cleared.contains("\"removed_objects\":1"), "{cleared}");
+    let metrics = get(management_address, "/api/metrics");
+    assert!(metrics.contains("\"cached_objects\":0"), "{metrics}");
+    assert!(metrics.contains("\"cache_paused\":false"), "{metrics}");
+    assert!(metrics.contains("\"corrupt_removed_total\":1"), "{metrics}");
+    assert!(metrics.contains("\"cache_dir\""), "{metrics}");
+
+    // Reset stats, then prune/verify-all on an empty cache are harmless.
+    assert!(post("/api/metrics/reset", "{\"confirm\":true}").contains("\"ok\":true"));
+    let metrics = get(management_address, "/api/metrics");
+    assert!(metrics.contains("\"total_requests\":0"), "{metrics}");
+    assert!(post("/api/cache/prune", "{}").contains("\"removed_objects\":0"));
+    assert!(post("/api/cache/verify-all", "{}").contains("\"checked\":0"));
+
     let _ = fs::remove_dir_all(root);
 }

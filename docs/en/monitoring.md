@@ -42,21 +42,72 @@ curl http://<cache-vm-ip>:8080/status
 - **Top hosts and recent activity:** aggregate host traffic and the latest
   redacted events. Signed query values are never shown.
 
-Cumulative counters, host totals and the latest 50 events are stored in
+Cumulative counters, host totals and the latest 200 events are stored in
 `metrics_path` (default `/var/lib/cache-meshy/metrics.json`) and survive service
 restarts. Uptime and active-request counts are session-only. Stored cache and
 software totals are read from disk/catalog each time the API is called.
 
+## Controls
+
+The panel is also the control surface. The activity log shows about six rows
+and scrolls for the rest, with result filtering and text search. The cached
+files table is searchable and scrollable and shows size, age, pin state and
+hash status per object.
+
+Available controls (all on the management listener, all token-protected when
+`management_token` is set):
+
+- **Pause / resume caching:** while paused, allowlisted Microsoft traffic
+  passes straight upstream; nothing is served from or written to the cache.
+- **Verify all / verify one:** re-check length and SHA-256 of stored objects.
+- **Pin / unpin:** pinned objects survive quota pruning (and cache clearing
+  when "keep pinned" is selected).
+- **Delete one, prune to quota, clear cache:** clearing asks for confirmation
+  in the panel and requires `confirm:true` in the API.
+- **Reset stats:** zeroes counters and the activity log; cached files stay.
+
+API equivalents: `GET /api/cache`, `POST /api/cache/pause|resume|verify-all|prune|clear`,
+`POST /api/cache/<key>/verify|pin`, `DELETE /api/cache/<key>`,
+`POST /api/metrics/reset`. Keys are the 64-character hex object keys shown in
+the inventory; anything else is rejected.
+
+## Where files live and how integrity is guaranteed
+
+Default layout on the VM:
+
+```text
+/var/lib/cache-meshy/cache/objects/<first-2-key-chars>/<key>.bin   object bytes
+/var/lib/cache-meshy/cache/objects/<first-2-key-chars>/<key>.json  metadata
+/var/lib/cache-meshy/cache/tmp/*.part                              in-progress downloads
+/var/lib/cache-meshy/cache/quarantine/                             corrupt objects removed from service
+/var/lib/cache-meshy/software/                                     software repository
+/var/lib/cache-meshy/metrics.json                                  counters and recent events
+/var/log/cache-meshy/observations.jsonl                            redacted request log
+```
+
+A download is written to a `.part` file first and only becomes a cache object
+after the complete body arrived with the exact expected length. Before it is
+committed, its SHA-256 is computed (streaming, constant memory) and stored in
+the `.json` metadata with a verification timestamp.
+
+Before **every** HIT — including Range responses — the complete object is
+re-verified against its recorded length and SHA-256, and the verified file
+handle is what gets served. If verification fails, the object is moved to
+`quarantine/`, never served, and the request is fetched fresh from Microsoft.
+Objects stored by older versions without a hash are hashed and backfilled on
+first use. Windows additionally verifies the signature/hash of update and
+driver packages itself, so there are two independent integrity layers.
+
 ## Security
 
-The panel is read-only, but it reveals client addresses, hosts, paths with
+The panel can now change cache state, and it reveals client addresses, hosts, paths with
 signed values redacted, and traffic volumes. Keep TCP 8080 on a trusted
 admin/shop LAN only. Never port-forward it to the internet and do not expose
 it to an untrusted customer network.
 
 For an extra layer, set `management_token` in
 `/etc/cache-meshy/config.toml`, restart the service, and enter the token when
-the panel asks. The token also protects `/api/metrics`, `/status` and software
+the panel asks. The token also protects `/api/metrics`, `/status`, the control API and software
 downloads; `/healthz` stays open for router/installer health checks. API
 clients can send `X-Cache-Meshy-Token: <token>` or
 `Authorization: Bearer <token>`.

@@ -32,10 +32,12 @@ curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/api/metrics
 ```
 
-Monitoring panel: `http://<cache-vm-ip>:8080/` — live use, HIT/MISS, bytes
-cached/served/fetched, storage, top hosts and recent activity in Persian or
-English, dark or light. See [monitoring](docs/en/monitoring.md). Keep port
-8080 on a trusted LAN only.
+Control panel: `http://<cache-vm-ip>:8080/` — live use, HIT/MISS, bytes
+cached/served/fetched, storage and integrity status, top hosts, a scrollable
+activity log, a searchable cached-files table and cache controls
+(pause/resume, verify, pin, delete, prune, clear) in Persian or English, dark
+or light. See [monitoring](docs/en/monitoring.md). Keep port 8080 on a
+trusted LAN only and set `management_token`.
 
 Config: `/etc/cache-meshy/config.toml`  
 Software catalog: `/etc/cache-meshy/software.toml`  
@@ -60,13 +62,15 @@ Implemented and tested locally:
 
 - HTTP forward/transparent-style proxy handling for GET/HEAD.
 - Microsoft host allowlist; unknown hosts pass through or are rejected by config.
-- Complete-object cache storage with metadata, range reads and quota pruning.
+- Complete-object cache storage with metadata, range reads, quota pruning and
+  SHA-256 integrity: hashed at commit, re-verified before every HIT, corrupt
+  objects quarantined and refetched instead of ever being served.
 - Simultaneous full-object fill coalescing: one upstream fill, followers wait
   and then read the completed object.
 - Observation JSONL logs with signed-query redaction.
 - Software catalog schema, SHA-256/size verification, current+previous
   retention logic and LAN file serving.
-- Embedded FA/EN dark/light monitoring panel, durable metrics API,
+- Embedded FA/EN dark/light control/monitoring panel, durable metrics API,
   health/status endpoints and CLI checks.
 - Idempotent Debian/Ubuntu installer with source-build fallback.
 

@@ -6,20 +6,24 @@ Cache-Meshy is a single Rust crate with small modules:
 - `allowlist`: exact and wildcard Microsoft host matching.
 - `cache_key`: deterministic key from service, normalized host/path and
   non-sensitive query; optional length/ETag/last-modified identity.
-- `store`: complete-object file store with JSON metadata, range reads, LRU
-  quota pruning and pinned-object protection.
+- `store`: complete-object file store with JSON metadata, SHA-256 recorded
+  at commit and re-verified before every serve, quarantine of corrupt
+  objects, range reads, LRU quota pruning and pinned-object protection.
 - `server`: threaded HTTP proxy and management listeners.
 - `software`: catalog validation, hash verification and retention.
 - `observation`: append-only JSONL request observations with query redaction.
-- `metrics`: durable cumulative counters, host totals and recent events.
-- `panel`: embedded FA/EN dark/light monitoring page.
+- `metrics`: durable cumulative counters (including integrity totals),
+  host totals and the latest 200 events.
+- `panel`: embedded FA/EN dark/light control and monitoring page with
+  scrollable activity log, searchable cache inventory and cache controls.
 
 ## Implemented
 
 - GET/HEAD HTTP proxy, absolute-form and origin-form.
 - Unknown-host passthrough/reject policy.
 - Complete-object Microsoft caching, Range hits, simultaneous fill coalescing.
-- Monitoring panel/API, health/status, software LAN serving, CLI checks.
+- Monitoring/control panel and API (pause/resume, verify, pin, delete,
+  prune, clear, reset stats), health/status, software LAN serving, CLI checks.
 - Debian/Ubuntu one-command installer with verified-release preference and
   source-build fallback.
 

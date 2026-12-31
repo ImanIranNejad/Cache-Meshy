@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::store::now;
 
-const MAX_RECENT_EVENTS: usize = 50;
+const MAX_RECENT_EVENTS: usize = 200;
 const MAX_HOSTS: usize = 100;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -51,6 +51,9 @@ pub struct Counters {
     pub bytes_from_upstream: u64,
     pub passthrough_bytes: u64,
     pub software_bytes_served: u64,
+    pub integrity_verified: u64,
+    pub integrity_legacy_backfilled: u64,
+    pub integrity_corrupt_removed: u64,
     pub last_activity_at: u64,
     pub hosts: BTreeMap<String, HostMetrics>,
     pub recent_events: Vec<ActivityEvent>,
@@ -178,6 +181,45 @@ impl Metrics {
         }
     }
 
+    pub fn record_integrity(&self, status: crate::store::VerifyStatus) {
+        self.note_integrity(status);
+        let counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = self.persist(&counters) {
+            eprintln!("cannot persist metrics: {error}");
+        }
+    }
+
+    /// Increment without persisting; the proxy event recorded right after
+    /// a HIT/MISS persists the counters, avoiding a second write per hit.
+    pub fn note_integrity(&self, status: crate::store::VerifyStatus) {
+        use crate::store::VerifyStatus;
+        let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        match status {
+            VerifyStatus::Verified => counters.integrity_verified += 1,
+            VerifyStatus::LegacyBackfilled => counters.integrity_legacy_backfilled += 1,
+            VerifyStatus::CorruptRemoved => counters.integrity_corrupt_removed += 1,
+            VerifyStatus::Missing => {}
+        }
+    }
+
+    pub fn record_integrity_counts(&self, verified: u64, legacy: u64, corrupt: u64) {
+        let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        counters.integrity_verified += verified;
+        counters.integrity_legacy_backfilled += legacy;
+        counters.integrity_corrupt_removed += corrupt;
+        if let Err(error) = self.persist(&counters) {
+            eprintln!("cannot persist metrics: {error}");
+        }
+    }
+
+    pub fn reset(&self) {
+        let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        *counters = Counters::default();
+        if let Err(error) = self.persist(&counters) {
+            eprintln!("cannot persist metrics: {error}");
+        }
+    }
+
     fn persist(&self, counters: &Counters) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -205,7 +247,8 @@ impl Metrics {
         } else {
             counters.cache_hits as f64 * 100.0 / hit_denominator as f64
         };
-        let mut top_hosts: Vec<(String, HostMetrics)> = counters.hosts.into_iter().collect();
+        let mut top_hosts: Vec<(String, HostMetrics)> =
+            counters.hosts.clone().into_iter().collect();
         top_hosts.sort_by(|a, b| {
             (b.1.bytes_from_cache + b.1.bytes_from_upstream)
                 .cmp(&(a.1.bytes_from_cache + a.1.bytes_from_upstream))
@@ -222,11 +265,11 @@ impl Metrics {
             total_local_bytes_served: counters.bytes_from_cache + counters.software_bytes_served,
             counters: Counters {
                 hosts: BTreeMap::new(),
-                recent_events: counters.recent_events.clone(),
-                ..counters
+                recent_events: Vec::new(),
+                ..counters.clone()
             },
             top_hosts,
-            recent_events: counters.recent_events.into_iter().rev().collect(),
+            recent_events: counters.recent_events.iter().rev().cloned().collect(),
         }
     }
 }

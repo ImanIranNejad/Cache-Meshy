@@ -48,6 +48,21 @@ impl CacheKey {
         Self(hex(&Sha256::digest(canonical.as_bytes())))
     }
 
+    /// Parse a key supplied by the management API. Only the exact
+    /// 64-character lowercase hex form produced by `new` is accepted,
+    /// which also makes path traversal through a key impossible.
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Some(Self(value.to_owned()))
+        } else {
+            None
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

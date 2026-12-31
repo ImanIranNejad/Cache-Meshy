@@ -5,16 +5,23 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cache-Meshy</title>
 <style>
-:root{color-scheme:dark;--bg:#0d1517;--panel:#142124;--panel2:#192a2e;--text:#edf7f5;--muted:#9db8b4;--line:#294247;--accent:#2dd4bf;--accent2:#38bdf8;--warn:#fbbf24;--bad:#fb7185;--good:#34d399;--shadow:0 18px 50px rgba(0,0,0,.28)}
-html[data-theme=light]{color-scheme:light;--bg:#eef6f5;--panel:#fff;--panel2:#f3faf9;--text:#12272b;--muted:#5d7774;--line:#d5e5e2;--accent:#0f766e;--accent2:#0284c7;--warn:#b45309;--bad:#be123c;--good:#047857;--shadow:0 18px 45px rgba(15,60,60,.10)}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(900px 500px at 85% -10%,color-mix(in srgb,var(--accent) 18%,transparent),transparent),var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}
-.wrap{max-width:1280px;margin:auto;padding:24px}header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}.brand{display:flex;align-items:center;gap:14px}.mark{width:48px;height:48px;border-radius:15px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;color:#06201d;font-weight:900;font-size:24px}h1{margin:0;font-size:28px;letter-spacing:-.5px}.sub{color:var(--muted);margin-top:3px}.actions{display:flex;gap:8px;flex-wrap:wrap}button{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:9px 14px;cursor:pointer;font:inherit}button:hover{border-color:var(--accent)}
-.status{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:16px 18px;box-shadow:var(--shadow);margin-bottom:16px}.dot{width:13px;height:13px;border-radius:50%;background:var(--good);box-shadow:0 0 0 6px color-mix(in srgb,var(--good) 18%,transparent)}.dot.bad{background:var(--bad);box-shadow:0 0 0 6px color-mix(in srgb,var(--bad) 18%,transparent)}.status strong{font-size:18px}.status span{color:var(--muted)}
-.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:var(--shadow);min-width:0}.label{color:var(--muted);font-size:13px;margin-bottom:8px}.value{font-size:30px;font-weight:800;letter-spacing:-.7px;white-space:nowrap}.hint{color:var(--muted);font-size:13px;margin-top:7px;line-height:1.6}.accent{color:var(--accent)}.good{color:var(--good)}.warn{color:var(--warn)}.bad{color:var(--bad)}
-.section{margin-top:16px}.section h2{font-size:19px;margin:0 0 12px}.bar{height:12px;background:color-mix(in srgb,var(--muted) 18%,transparent);border-radius:999px;overflow:hidden;margin:12px 0 8px}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:inherit;transition:width .5s}
-table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:start;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;direction:ltr;text-align:left;word-break:break-all}.pill{display:inline-block;padding:3px 8px;border-radius:999px;background:color-mix(in srgb,var(--accent) 15%,transparent);color:var(--accent);font-weight:700;font-size:12px}.pill.bad{background:color-mix(in srgb,var(--bad) 15%,transparent);color:var(--bad)}.pill.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
-.two{display:grid;grid-template-columns:1fr 1.5fr;gap:14px}.empty{color:var(--muted);padding:18px 0}footer{color:var(--muted);font-size:13px;padding:20px 2px;line-height:1.7}
-@media(max-width:1000px){.grid{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}@media(max-width:620px){.wrap{padding:14px}header{align-items:flex-start;flex-direction:column}.grid{grid-template-columns:1fr}.value{font-size:27px}.hide-mobile{display:none}th,td{padding:9px 5px}}
+:root{color-scheme:dark;--bg:#0c1416;--panel:#131f22;--panel2:#18282c;--text:#edf7f5;--muted:#9db8b4;--line:#294247;--accent:#2dd4bf;--accent2:#38bdf8;--warn:#fbbf24;--bad:#fb7185;--good:#34d399;--shadow:0 14px 40px rgba(0,0,0,.26)}
+html[data-theme=light]{color-scheme:light;--bg:#edf5f4;--panel:#fff;--panel2:#f2faf9;--text:#12272b;--muted:#5d7774;--line:#d5e5e2;--accent:#0f766e;--accent2:#0284c7;--warn:#b45309;--bad:#be123c;--good:#047857;--shadow:0 14px 36px rgba(15,60,60,.09)}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(900px 480px at 85% -10%,color-mix(in srgb,var(--accent) 16%,transparent),transparent),var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;font-size:15px}
+.wrap{max-width:1320px;margin:auto;padding:20px}header{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:14px}.brand{display:flex;align-items:center;gap:12px}.mark{width:44px;height:44px;border-radius:14px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;color:#06201d;font-weight:900;font-size:22px}h1{margin:0;font-size:26px;letter-spacing:-.5px}.sub{color:var(--muted);margin-top:2px;font-size:13px}.actions{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+button{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:8px 13px;cursor:pointer;font:inherit;font-size:13px}button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:wait}button.primary{background:color-mix(in srgb,var(--accent) 18%,var(--panel));border-color:var(--accent);font-weight:700}button.danger{border-color:color-mix(in srgb,var(--bad) 55%,var(--line));color:var(--bad)}button.small{padding:4px 9px;font-size:12px}
+input,select{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:10px;padding:8px 10px;font:inherit;font-size:13px;min-width:0}input:focus,select:focus{outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);border-color:var(--accent)}label.check{display:inline-flex;gap:6px;align-items:center;color:var(--muted);font-size:13px;cursor:pointer}
+.status{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:13px 16px;box-shadow:var(--shadow);margin-bottom:12px}.status-main{display:flex;align-items:center;gap:10px}.dot{width:12px;height:12px;border-radius:50%;background:var(--good);box-shadow:0 0 0 6px color-mix(in srgb,var(--good) 18%,transparent);flex:none}.dot.bad{background:var(--bad);box-shadow:0 0 0 6px color-mix(in srgb,var(--bad) 18%,transparent)}.dot.warn{background:var(--warn);box-shadow:0 0 0 6px color-mix(in srgb,var(--warn) 18%,transparent)}.status strong{font-size:16px}.status span{color:var(--muted);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:11px}.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:15px;box-shadow:var(--shadow);min-width:0}.label{color:var(--muted);font-size:12.5px;margin-bottom:6px}.value{font-size:26px;font-weight:800;letter-spacing:-.5px;white-space:nowrap}.hint{color:var(--muted);font-size:12.5px;margin-top:6px;line-height:1.65}.accent{color:var(--accent)}.good{color:var(--good)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.section{margin-top:12px}.section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}.section h2{font-size:17px;margin:0}.toolbar{display:flex;gap:7px;flex-wrap:wrap;align-items:center}.toolbar input[type=search]{width:220px}
+.bar{height:10px;background:color-mix(in srgb,var(--muted) 18%,transparent);border-radius:999px;overflow:hidden;margin:9px 0 6px}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:inherit;transition:width .5s}
+.two{display:grid;grid-template-columns:1fr 1.35fr;gap:11px}.kv{display:grid;grid-template-columns:auto 1fr;gap:5px 12px;font-size:13px;margin-top:10px}.kv dt{color:var(--muted)}.kv dd{margin:0;min-width:0}
+.scrollbox{overflow:auto;border:1px solid var(--line);border-radius:12px;background:color-mix(in srgb,var(--panel) 72%,transparent);scrollbar-width:thin}.activity-scroll{max-height:252px}.inventory-scroll{max-height:348px}.hosts-scroll{max-height:238px}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:start;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:middle}thead th{position:sticky;top:0;background:var(--panel2);color:var(--muted);font-weight:600;z-index:1;white-space:nowrap}tbody tr:hover{background:color-mix(in srgb,var(--accent) 6%,transparent)}tbody tr:last-child td{border-bottom:0}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}.ltr{direction:ltr;unicode-bidi:isolate;display:inline-block}.pathcell{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left}.hostcell{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--accent) 15%,transparent);color:var(--accent);font-weight:700;font-size:11.5px;white-space:nowrap}.pill.bad{background:color-mix(in srgb,var(--bad) 15%,transparent);color:var(--bad)}.pill.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}.pill.good{background:color-mix(in srgb,var(--good) 15%,transparent);color:var(--good)}.pill.muted{background:color-mix(in srgb,var(--muted) 16%,transparent);color:var(--muted)}
+.empty{color:var(--muted);padding:16px}.toast{min-height:20px;color:var(--muted);font-size:13px;margin-top:9px}.toast.error{color:var(--bad)}footer{color:var(--muted);font-size:12.5px;padding:16px 2px;line-height:1.7}
+@media(max-width:1020px){.grid{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}@media(max-width:640px){.wrap{padding:12px}header{align-items:flex-start;flex-direction:column}.grid{grid-template-columns:1fr 1fr}.value{font-size:21px}.hide-mobile{display:none}.toolbar input[type=search]{width:160px}th,td{padding:6px 5px}}
 </style>
 </head>
 <body>
@@ -22,66 +29,177 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:start;
 <header>
   <div class="brand"><div class="mark">C</div><div><h1>Cache-Meshy</h1><div class="sub" data-i18n="subtitle"></div></div></div>
   <div class="actions">
+    <label class="check"><input type="checkbox" id="autoRefresh" checked><span data-i18n="autoRefresh"></span></label>
     <button id="langBtn" type="button"></button>
     <button id="themeBtn" type="button"></button>
     <button id="refreshBtn" type="button" data-i18n="refresh"></button>
   </div>
 </header>
 
-<section class="status"><div id="healthDot" class="dot"></div><div><strong id="healthText">…</strong><br><span id="healthMeta"></span></div></section>
+<section class="status">
+  <div class="status-main"><div id="healthDot" class="dot"></div><div><strong id="healthText">…</strong><br><span id="healthMeta"></span></div></div>
+  <div class="toolbar">
+    <button id="pauseBtn" type="button" class="primary"></button>
+    <button id="verifyAllBtn" type="button" data-i18n="verifyAll"></button>
+    <button id="pruneBtn" type="button" data-i18n="prune"></button>
+    <label class="check"><input type="checkbox" id="keepPinned"><span data-i18n="keepPinned"></span></label>
+    <button id="clearBtn" type="button" class="danger" data-i18n="clearCache"></button>
+    <button id="resetBtn" type="button" class="danger" data-i18n="resetStats"></button>
+  </div>
+</section>
+<div id="toast" class="toast" role="status"></div>
 
 <section class="grid" id="cards"></section>
 
 <section class="two section">
-  <div class="card"><h2 data-i18n="storage"></h2><div id="storage"></div></div>
-  <div class="card"><h2 data-i18n="hosts"></h2><div id="hosts"></div></div>
+  <div class="card"><h2 data-i18n="storageIntegrity"></h2><div id="storage"></div><div id="integrity"></div></div>
+  <div class="card"><h2 data-i18n="hosts"></h2><div id="hosts" class="scrollbox hosts-scroll"></div></div>
 </section>
 
-<section class="card section"><h2 data-i18n="activity"></h2><div id="activity"></div></section>
+<section class="card section">
+  <div class="section-head"><h2 data-i18n="inventory"></h2>
+    <div class="toolbar"><input type="search" id="inventorySearch"><span class="hint" id="inventoryCount"></span></div>
+  </div>
+  <div id="inventory" class="scrollbox inventory-scroll"></div>
+</section>
+
+<section class="card section">
+  <div class="section-head"><h2 data-i18n="activity"></h2>
+    <div class="toolbar">
+      <select id="activityFilter">
+        <option value="">ALL</option><option>HIT</option><option>MISS</option><option>MISS-STORED</option>
+        <option>PASSTHROUGH</option><option>REJECTED</option><option>ERROR</option><option>SOFTWARE</option>
+      </select>
+      <input type="search" id="activitySearch">
+    </div>
+  </div>
+  <div id="activity" class="scrollbox activity-scroll"></div>
+</section>
 <footer id="footer"></footer>
 </div>
 <script>
 const I={
-fa:{dir:'rtl',subtitle:'پنل مانیتورینگ کش مایکروسافت و مخزن نرم‌افزار',refresh:'به‌روزرسانی',lang:'English',themeDark:'روشن',themeLight:'تیره',online:'سرویس فعال است',offline:'ارتباط با سرویس قطع است',inUse:'در حال استفاده',idle:'فعلاً درخواست فعالی نیست',uptime:'مدت روشن بودن',version:'نسخه',active:'درخواست فعال',total:'کل درخواست‌ها',candidates:'درخواست قابل کش',hitRate:'نرخ برخورد کش',hits:'HIT',misses:'MISS',stored:'ذخیره‌شده در کش',servedCache:'سرو شده از کش',upstream:'گرفته‌شده از اینترنت',saved:'صرفه‌جویی تخمینی اینترنت',localServed:'کل سرو محلی',passthrough:'عبور مستقیم',rejected:'ردشده',errors:'خطا',software:'دانلود نرم‌افزار',softwareBytes:'حجم سرو نرم‌افزار',last:'آخرین فعالیت',never:'هنوز فعالیتی ثبت نشده',storage:'فضای ذخیره‌سازی',microsoftCache:'کش مایکروسافت',softwareRepo:'مخزن نرم‌افزار',objects:'فایل',apps:'برنامه',versions:'نسخه',quota:'از سقف',hosts:'میزبان‌های پرترافیک',activity:'فعالیت‌های اخیر',time:'زمان',client:'سیستم',host:'میزبان',result:'نتیجه',bytes:'حجم',path:'مسیر',noData:'هنوز داده‌ای ثبت نشده است.',updated:'آخرین به‌روزرسانی پنل',auto:'هر ۵ ثانیه خودکار تازه می‌شود؛ شمارنده‌ها بعد از restart هم می‌مانند.',token:'توکن مدیریت Cache-Meshy را وارد کن:',denied:'دسترسی رد شد؛ توکن درست نیست یا تنظیم نشده است.'},
-en:{dir:'ltr',subtitle:'Microsoft cache and software repository monitoring',refresh:'Refresh',lang:'فارسی',themeDark:'Light',themeLight:'Dark',online:'Service is online',offline:'Cannot reach the service',inUse:'In use now',idle:'No active request right now',uptime:'Uptime',version:'Version',active:'Active requests',total:'Total requests',candidates:'Cache candidates',hitRate:'Cache hit rate',hits:'HIT',misses:'MISS',stored:'Stored in cache',servedCache:'Served from cache',upstream:'Fetched from internet',saved:'Estimated internet saved',localServed:'Total served locally',passthrough:'Pass-through',rejected:'Rejected',errors:'Errors',software:'Software downloads',softwareBytes:'Software bytes served',last:'Last activity',never:'No activity recorded yet',storage:'Storage',microsoftCache:'Microsoft cache',softwareRepo:'Software repository',objects:'objects',apps:'apps',versions:'versions',quota:'of quota',hosts:'Top hosts',activity:'Recent activity',time:'Time',client:'Client',host:'Host',result:'Result',bytes:'Bytes',path:'Path',noData:'No data recorded yet.',updated:'Panel updated',auto:'Auto-refreshes every 5 seconds; counters survive restarts.',token:'Enter the Cache-Meshy management token:',denied:'Access denied; the token is missing or incorrect.'}
+fa:{dir:'rtl',subtitle:'پنل کنترل و مانیتورینگ کش مایکروسافت و مخزن نرم‌افزار',refresh:'به‌روزرسانی',autoRefresh:'تازه‌سازی خودکار',lang:'English',themeDark:'روشن',themeLight:'تیره',online:'سرویس فعال است',offline:'ارتباط با سرویس قطع است',paused:'کش موقتاً متوقف است؛ دانلودها مستقیم از اینترنت می‌آیند',inUse:'در حال استفاده',idle:'فعلاً درخواست فعالی نیست',uptime:'مدت روشن بودن',version:'نسخه',last:'آخرین فعالیت',never:'هنوز فعالیتی ثبت نشده',
+pause:'توقف کش',resume:'ادامه کش',verifyAll:'بررسی سلامت همه',prune:'پاک‌سازی تا سقف',keepPinned:'نگه‌داشتن سنجاق‌شده‌ها',clearCache:'خالی‌کردن کش',resetStats:'صفرکردن آمار',
+active:'درخواست فعال',hitRate:'نرخ برخورد کش',servedCache:'سرو شده از کش',upstream:'گرفته‌شده از اینترنت',total:'کل درخواست‌ها',candidates:'درخواست قابل کش',stored:'ذخیره‌شده در کش',software:'دانلود نرم‌افزار',localServed:'کل سرو محلی',saved:'صرفه‌جویی تخمینی اینترنت',passthrough:'عبور مستقیم',rejected:'ردشده',errors:'خطا',objects:'فایل',hits:'HIT',misses:'MISS',
+storageIntegrity:'فضا، سلامت و مسیرها',microsoftCache:'کش مایکروسافت',softwareRepo:'مخزن نرم‌افزار',apps:'برنامه',versions:'نسخه',quota:'از سقف',hashed:'دارای SHA-256',legacy:'قدیمی بدون هش',pinned:'سنجاق‌شده',corruptRemoved:'خراب حذف‌شده',verifiedTotal:'بررسی موفق',cachePath:'مسیر کش',objectsPath:'فایل‌های کش',softwarePath:'مخزن نرم‌افزار',metricsPath:'آمار',logPath:'لاگ رویدادها',
+hosts:'میزبان‌های پرترافیک',host:'میزبان',inventory:'فایل‌های داخل کش',searchInventory:'جستجو در میزبان یا مسیر…',size:'حجم',age:'سن',hash:'هش / سلامت',actions:'عملیات',verify:'بررسی',pin:'سنجاق',unpin:'برداشتن سنجاق',del:'حذف',hashRecorded:'هش ثبت شده',legacyUnverified:'قدیمی؛ در اولین استفاده هش می‌شود',lengthMismatch:'حجم ناهماهنگ',missingData:'فایل داده گم شده',
+activity:'لاگ فعالیت',searchActivity:'جستجو در لاگ…',time:'زمان',client:'سیستم',result:'نتیجه',bytes:'حجم',path:'مسیر',noData:'داده‌ای نیست.',showing:'نمایش',of:'از',
+confirmClear:'همه فایل‌های کش مایکروسافت حذف شوند؟ دانلود بعدی دوباره از اینترنت می‌آید.',confirmReset:'همه شمارنده‌ها و لاگ فعالیت صفر شوند؟ فایل‌های کش حذف نمی‌شوند.',confirmDelete:'این فایل از کش حذف شود؟',confirmVerifyAll:'سلامت همه فایل‌های کش با SHA-256 بررسی شود؟ برای کش بزرگ ممکن است کمی طول بکشد.',
+done:'انجام شد.',failed:'ناموفق بود',removed:'حذف شد',checked:'بررسی شد',updated:'آخرین به‌روزرسانی پنل',auto:'هر ۵ ثانیه تازه می‌شود؛ اسکرول و فیلترها حفظ می‌شوند. شمارنده‌ها بعد از restart هم می‌مانند.',token:'توکن مدیریت Cache-Meshy را وارد کن:',denied:'دسترسی رد شد؛ توکن درست نیست.'},
+en:{dir:'ltr',subtitle:'Microsoft cache and software repository control panel',refresh:'Refresh',autoRefresh:'Auto-refresh',lang:'فارسی',themeDark:'Light',themeLight:'Dark',online:'Service is online',offline:'Cannot reach the service',paused:'Caching paused; downloads go straight to the internet',inUse:'In use now',idle:'No active request right now',uptime:'Uptime',version:'Version',last:'Last activity',never:'No activity recorded yet',
+pause:'Pause cache',resume:'Resume cache',verifyAll:'Verify all',prune:'Prune to quota',keepPinned:'Keep pinned',clearCache:'Clear cache',resetStats:'Reset stats',
+active:'Active requests',hitRate:'Cache hit rate',servedCache:'Served from cache',upstream:'Fetched from internet',total:'Total requests',candidates:'Cache candidates',stored:'Stored in cache',software:'Software downloads',localServed:'Total served locally',saved:'Estimated internet saved',passthrough:'Pass-through',rejected:'Rejected',errors:'Errors',objects:'objects',hits:'HIT',misses:'MISS',
+storageIntegrity:'Storage, integrity and paths',microsoftCache:'Microsoft cache',softwareRepo:'Software repository',apps:'apps',versions:'versions',quota:'of quota',hashed:'With SHA-256',legacy:'Legacy without hash',pinned:'Pinned',corruptRemoved:'Corrupt removed',verifiedTotal:'Verified OK',cachePath:'Cache path',objectsPath:'Cache objects',softwarePath:'Software repository',metricsPath:'Metrics',logPath:'Event log',
+hosts:'Top hosts',host:'Host',inventory:'Cached files',searchInventory:'Search host or path…',size:'Size',age:'Age',hash:'Hash / integrity',actions:'Actions',verify:'Verify',pin:'Pin',unpin:'Unpin',del:'Delete',hashRecorded:'Hash recorded',legacyUnverified:'Legacy; hashed on first use',lengthMismatch:'Length mismatch',missingData:'Data file missing',
+activity:'Activity log',searchActivity:'Search log…',time:'Time',client:'Client',result:'Result',bytes:'Bytes',path:'Path',noData:'No data.',showing:'Showing',of:'of',
+confirmClear:'Delete all Microsoft cache files? The next download will come from the internet again.',confirmReset:'Reset all counters and the activity log? Cached files are not deleted.',confirmDelete:'Delete this file from the cache?',confirmVerifyAll:'Verify every cached file with SHA-256? A large cache may take a while.',
+done:'Done.',failed:'Failed',removed:'removed',checked:'checked',updated:'Panel updated',auto:'Refreshes every 5 seconds; scroll and filters are preserved. Counters survive restarts.',token:'Enter the Cache-Meshy management token:',denied:'Access denied; the token is incorrect.'}
 };
 let lang=localStorage.getItem('cache-meshy-lang')||'fa';
 let theme=localStorage.getItem('cache-meshy-theme')||'dark';
-let lastData=null;
+let lastData=null,lastInventory=null,busy=false;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function bytes(n){n=Number(n||0);const u=['B','KiB','MiB','GiB','TiB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return `${n.toLocaleString(lang==='fa'?'fa-IR':'en-US',{maximumFractionDigits:i?2:0})} ${u[i]}`}
+const t=()=>I[lang];
 function num(n){return Number(n||0).toLocaleString(lang==='fa'?'fa-IR':'en-US')}
+function ltr(html){return `<span class="ltr" dir="ltr">${html}</span>`}
+function bytesHtml(n){n=Number(n||0);const u=['B','KiB','MiB','GiB','TiB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}const v=n.toLocaleString(lang==='fa'?'fa-IR':'en-US',{maximumFractionDigits:i?2:0});return ltr(`${esc(v)} ${u[i]}`)}
+function pctHtml(n){return ltr(`${esc(Number(n||0).toFixed(1))}%`)}
 function duration(s){s=Number(s||0);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),sec=s%60;return [d&&d+'d',h&&h+'h',m&&m+'m',sec+'s'].filter(Boolean).join(' ')}
-function when(ts){if(!ts)return I[lang].never;return new Date(ts*1000).toLocaleString(lang==='fa'?'fa-IR':'en-US')}
-function applyChrome(){const t=I[lang];document.documentElement.lang=lang;document.documentElement.dir=t.dir;document.documentElement.dataset.theme=theme;document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t[e.dataset.i18n]);$('langBtn').textContent=t.lang;$('themeBtn').textContent=theme==='dark'?t.themeDark:t.themeLight;localStorage.setItem('cache-meshy-lang',lang);localStorage.setItem('cache-meshy-theme',theme)}
-function card(label,value,hint='',cls=''){return `<article class="card"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div>${hint?`<div class="hint">${esc(hint)}</div>`:''}</article>`}
-function storageBlock(title,used,quota,detail){const pct=quota?Math.min(100,used*100/quota):0;return `<div class="label">${esc(title)}</div><div class="value" style="font-size:24px">${esc(bytes(used))}</div><div class="bar"><i style="width:${pct}%"></i></div><div class="hint">${esc(pct.toFixed(1))}% ${esc(I[lang].quota)} ${esc(bytes(quota))} · ${esc(detail)}</div>`}
-function render(d){lastData=d;const t=I[lang];const active=(d.active_proxy_requests||0)+(d.active_management_requests||0);
-$('healthDot').className='dot';$('healthText').textContent=`${t.online} · ${active?t.inUse:t.idle}`;
-$('healthMeta').textContent=`${t.version} ${d.version} · ${t.uptime}: ${duration(d.uptime_seconds)} · ${t.last}: ${when(d.last_activity_at)}`;
+function when(ts){if(!ts)return t().never;return new Date(ts*1000).toLocaleString(lang==='fa'?'fa-IR':'en-US')}
+function toast(msg,error=false){const e=$('toast');e.textContent=msg;e.className='toast'+(error?' error':'')}
+function applyChrome(){document.documentElement.lang=lang;document.documentElement.dir=t().dir;document.documentElement.dataset.theme=theme;document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t()[e.dataset.i18n]);$('langBtn').textContent=t().lang;$('themeBtn').textContent=theme==='dark'?t().themeDark:t().themeLight;$('inventorySearch').placeholder=t().searchInventory;$('activitySearch').placeholder=t().searchActivity;localStorage.setItem('cache-meshy-lang',lang);localStorage.setItem('cache-meshy-theme',theme)}
+function preserveScroll(ids,fn){const pos={};ids.forEach(id=>{const e=$(id);if(e)pos[id]=e.scrollTop});fn();ids.forEach(id=>{const e=$(id);if(e)e.scrollTop=pos[id]||0})}
+function card(label,valueHtml,hint='',cls=''){return `<article class="card"><div class="label">${esc(label)}</div><div class="value ${cls}">${valueHtml}</div>${hint?`<div class="hint">${hint}</div>`:''}</article>`}
+function storageBlock(title,used,quota,detail){const pct=quota?Math.min(100,used*100/quota):0;return `<div class="label">${esc(title)}</div><div class="value" style="font-size:22px">${bytesHtml(used)}</div><div class="bar"><i style="width:${pct}%"></i></div><div class="hint">${pctHtml(pct)} ${esc(t().quota)} ${bytesHtml(quota)} · ${esc(detail)}</div>`}
+function pill(result){const cls=result.includes('ERROR')||result==='REJECTED'?'bad':result==='PASSTHROUGH'||result==='MISS'?'warn':result==='HIT'||result==='MISS-STORED'?'good':'';return `<span class="pill ${cls}">${esc(result)}</span>`}
+function render(d){lastData=d;const active=(d.active_proxy_requests||0)+(d.active_management_requests||0);
+$('healthDot').className='dot'+(d.cache_paused?' warn':'');
+$('healthText').textContent=d.cache_paused?t().paused:`${t().online} · ${active?t().inUse:t().idle}`;
+$('healthMeta').textContent=`${t().version} ${d.version} · ${t().uptime}: ${duration(d.uptime_seconds)} · ${t().last}: ${when(d.last_activity_at)}`;
+$('pauseBtn').textContent=d.cache_paused?t().resume:t().pause;
 $('cards').innerHTML=[
-card(t.active,num(active),`${num(d.active_proxy_requests)} proxy · ${num(d.active_management_requests)} management`,active?'accent':''),
-card(t.hitRate,`${Number(d.hit_rate_percent||0).toFixed(1)}%`,`${t.hits}: ${num(d.cache_hits)} · ${t.misses}: ${num(d.cache_misses)}`,'good'),
-card(t.servedCache,bytes(d.bytes_from_cache),t.saved,'accent'),
-card(t.upstream,bytes(d.bytes_from_upstream),`${t.passthrough}: ${bytes(d.passthrough_bytes)}`),
-card(t.total,num(d.total_requests),`${t.candidates}: ${num(d.cache_candidates)}`),
-card(t.stored,bytes(d.cached_bytes),`${num(d.cached_objects)} ${t.objects}`),
-card(t.software,num(d.software_downloads),`${t.softwareBytes}: ${bytes(d.software_bytes_served)}`),
-card(t.localServed,bytes(d.total_local_bytes_served),`${t.rejected}: ${num(d.rejected_requests)} · ${t.errors}: ${num(d.error_requests)}`,d.error_requests?'warn':'')
+card(t().active,ltr(num(active)),`${ltr(num(d.active_proxy_requests)+' proxy')} · ${ltr(num(d.active_management_requests)+' management')}`,active?'accent':''),
+card(t().hitRate,pctHtml(d.hit_rate_percent),`${t().hits}: ${num(d.cache_hits)} · ${t().misses}: ${num(d.cache_misses)}`,'good'),
+card(t().servedCache,bytesHtml(d.bytes_from_cache),esc(t().saved),'accent'),
+card(t().upstream,bytesHtml(d.bytes_from_upstream),`${esc(t().passthrough)}: ${bytesHtml(d.passthrough_bytes)}`),
+card(t().total,ltr(num(d.total_requests)),`${esc(t().candidates)}: ${num(d.cache_candidates)}`),
+card(t().stored,bytesHtml(d.cached_bytes),`${num(d.cached_objects)} ${esc(t().objects)}`),
+card(t().software,ltr(num(d.software_downloads)),bytesHtml(d.software_bytes_served)),
+card(t().localServed,bytesHtml(d.total_local_bytes_served),`${esc(t().rejected)}: ${num(d.rejected_requests)} · ${esc(t().errors)}: ${num(d.error_requests)}`,d.error_requests?'warn':'')
 ].join('');
-$('storage').innerHTML=storageBlock(t.microsoftCache,d.cached_bytes,d.quotas.microsoft_bytes,`${num(d.cached_objects)} ${t.objects}`)+'<br>'+storageBlock(t.softwareRepo,d.software_stored_bytes,d.quotas.software_bytes,`${num(d.software_apps)} ${t.apps} · ${num(d.software_versions)} ${t.versions} · ${num(d.software_files_present)} files`);
+const ig=d.integrity||{},paths=d.paths||{};
+$('storage').innerHTML=storageBlock(t().microsoftCache,d.cached_bytes,d.quotas.microsoft_bytes,`${num(d.cached_objects)} ${t().objects}`)+'<br>'+storageBlock(t().softwareRepo,d.software_stored_bytes,d.quotas.software_bytes,`${num(d.software_apps)} ${t().apps} · ${num(d.software_versions)} ${t().versions}`);
+$('integrity').innerHTML=`<dl class="kv">
+<dt>${esc(t().hashed)}</dt><dd>${num(ig.hashed_objects)} / ${num(d.cached_objects)}</dd>
+<dt>${esc(t().legacy)}</dt><dd>${num(ig.legacy_objects)}</dd>
+<dt>${esc(t().pinned)}</dt><dd>${num(ig.pinned_objects)}</dd>
+<dt>${esc(t().verifiedTotal)}</dt><dd>${num(ig.verified_total)}</dd>
+<dt>${esc(t().corruptRemoved)}</dt><dd>${num(ig.corrupt_removed_total)}</dd>
+<dt>${esc(t().cachePath)}</dt><dd class="mono ltr">${esc(paths.cache_dir||'')}</dd>
+<dt>${esc(t().objectsPath)}</dt><dd class="mono ltr">${esc(paths.objects_dir||'')}</dd>
+<dt>${esc(t().softwarePath)}</dt><dd class="mono ltr">${esc(paths.software_dir||'')}</dd>
+<dt>${esc(t().metricsPath)}</dt><dd class="mono ltr">${esc(paths.metrics_path||'')}</dd>
+<dt>${esc(t().logPath)}</dt><dd class="mono ltr">${esc(paths.observation_log||'')}</dd></dl>`;
+preserveScroll(['hosts','activity'],()=>{
 const hosts=d.top_hosts||[];
-$('hosts').innerHTML=hosts.length?`<table><thead><tr><th>${t.host}</th><th>${t.total}</th><th>${t.hits}</th><th>${t.servedCache}</th><th>${t.upstream}</th></tr></thead><tbody>${hosts.map(([h,m])=>`<tr><td class="mono">${esc(h)}</td><td>${num(m.requests)}</td><td>${num(m.hits)}</td><td>${bytes(m.bytes_from_cache)}</td><td>${bytes(m.bytes_from_upstream)}</td></tr>`).join('')}</tbody></table>`:`<div class="empty">${t.noData}</div>`;
-const events=d.recent_events||[];
-$('activity').innerHTML=events.length?`<table><thead><tr><th>${t.time}</th><th class="hide-mobile">${t.client}</th><th>${t.host}</th><th>${t.result}</th><th>${t.bytes}</th><th class="hide-mobile">${t.path}</th></tr></thead><tbody>${events.map(e=>`<tr><td>${esc(when(e.timestamp))}</td><td class="mono hide-mobile">${esc(e.client)}</td><td class="mono">${esc(e.host)}</td><td><span class="pill ${e.result.includes('ERROR')||e.result==='REJECTED'?'bad':e.result==='PASSTHROUGH'?'warn':''}">${esc(e.result)}</span></td><td>${bytes(e.bytes_sent)}</td><td class="mono hide-mobile">${esc(e.path_and_query)}</td></tr>`).join('')}</tbody></table>`:`<div class="empty">${t.noData}</div>`;
-$('footer').textContent=`${t.updated}: ${new Date().toLocaleTimeString(lang==='fa'?'fa-IR':'en-US')} · ${t.auto}`;
+$('hosts').innerHTML=hosts.length?`<table><thead><tr><th>${t().host}</th><th>${t().total}</th><th>${t().hits}</th><th>${t().servedCache}</th><th>${t().upstream}</th></tr></thead><tbody>${hosts.map(([h,m])=>`<tr><td class="mono hostcell" title="${esc(h)}">${esc(h)}</td><td>${num(m.requests)}</td><td>${num(m.hits)}</td><td>${bytesHtml(m.bytes_from_cache)}</td><td>${bytesHtml(m.bytes_from_upstream)}</td></tr>`).join('')}</tbody></table>`:`<div class="empty">${t().noData}</div>`;
+renderActivity();
+});
+$('footer').textContent=`${t().updated}: ${new Date().toLocaleTimeString(lang==='fa'?'fa-IR':'en-US')} · ${t().auto}`;
 }
-async function load(){try{let token=sessionStorage.getItem('cache-meshy-token')||'';let r=await fetch('/api/metrics',{headers:token?{'X-Cache-Meshy-Token':token}:{}});if(r.status===401){token=prompt(I[lang].token)||'';if(token){sessionStorage.setItem('cache-meshy-token',token);r=await fetch('/api/metrics',{headers:{'X-Cache-Meshy-Token':token}})}}if(!r.ok)throw new Error(r.status===401?I[lang].denied:r.status);render(await r.json())}catch(e){$('healthDot').className='dot bad';$('healthText').textContent=I[lang].offline;$('healthMeta').textContent=String(e.message||e)}}
-$('langBtn').onclick=()=>{lang=lang==='fa'?'en':'fa';applyChrome();if(lastData)render(lastData);load()};
+function renderActivity(){if(!lastData)return;const filter=$('activityFilter').value;const q=$('activitySearch').value.trim().toLowerCase();
+let events=lastData.recent_events||[];
+if(filter)events=events.filter(e=>e.result===filter);
+if(q)events=events.filter(e=>(e.host+' '+e.path_and_query+' '+e.client+' '+e.result).toLowerCase().includes(q));
+$('activity').innerHTML=events.length?`<table><thead><tr><th>${t().time}</th><th class="hide-mobile">${t().client}</th><th>${t().host}</th><th>${t().result}</th><th>${t().bytes}</th><th class="hide-mobile">${t().path}</th></tr></thead><tbody>${events.map(e=>`<tr><td>${esc(when(e.timestamp))}</td><td class="mono hide-mobile">${esc(e.client)}</td><td class="mono hostcell" title="${esc(e.host)}">${esc(e.host)}</td><td>${pill(e.result)}</td><td>${bytesHtml(e.bytes_sent)}</td><td class="mono pathcell hide-mobile" title="${esc(e.path_and_query)}">${esc(e.path_and_query)}</td></tr>`).join('')}</tbody></table>`:`<div class="empty">${t().noData}</div>`}
+function integrityPill(o){const map={'hash-recorded':['good',t().hashRecorded],'legacy-unverified':['warn',t().legacyUnverified],'length-mismatch':['bad',t().lengthMismatch],'missing-data':['bad',t().missingData]};const [cls,label]=map[o.integrity]||['muted',o.integrity];const short=o.sha256?o.sha256.slice(0,10)+'…':'';return `<span class="pill ${cls}">${esc(label)}</span>${short?`<div class="mono ltr" title="${esc(o.sha256)}">${esc(short)}</div>`:''}`}
+function renderInventory(){if(!lastInventory)return;const q=$('inventorySearch').value.trim().toLowerCase();let objects=lastInventory.objects||[];
+const total=objects.length;
+if(q)objects=objects.filter(o=>(o.host+' '+o.path_and_query+' '+o.key).toLowerCase().includes(q));
+$('inventoryCount').textContent=`${t().showing} ${num(objects.length)} ${t().of} ${num(total)}`;
+preserveScroll(['inventory'],()=>{
+$('inventory').innerHTML=objects.length?`<table><thead><tr><th>${t().host}</th><th>${t().path}</th><th>${t().size}</th><th class="hide-mobile">${t().age}</th><th>${t().hash}</th><th>${t().actions}</th></tr></thead><tbody>${objects.map(o=>`<tr>
+<td class="mono hostcell" title="${esc(o.host)}">${esc(o.host)}${o.pinned?` <span class="pill muted">${t().pinned}</span>`:''}</td>
+<td class="mono pathcell" title="${esc(o.path_and_query)}">${esc(o.path_and_query)}</td>
+<td>${bytesHtml(o.length)}</td><td class="hide-mobile">${ltr(esc(duration(o.age_seconds)))}</td>
+<td>${integrityPill(o)}</td>
+<td><div class="toolbar">
+<button type="button" class="small" data-action="verify" data-key="${esc(o.key)}">${t().verify}</button>
+<button type="button" class="small" data-action="pin" data-key="${esc(o.key)}" data-pinned="${o.pinned?'1':'0'}">${o.pinned?t().unpin:t().pin}</button>
+<button type="button" class="small danger" data-action="delete" data-key="${esc(o.key)}">${t().del}</button>
+</div></td></tr>`).join('')}</tbody></table>`:`<div class="empty">${t().noData}</div>`;
+})}
+async function api(path,options={}){let token=sessionStorage.getItem('cache-meshy-token')||'';
+const run=()=>fetch(path,{...options,headers:{...(options.body?{'Content-Type':'application/json'}:{}),...(token?{'X-Cache-Meshy-Token':token}:{})}});
+let r=await run();
+if(r.status===401){token=prompt(t().token)||'';if(token){sessionStorage.setItem('cache-meshy-token',token);r=await run()}}
+const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{}
+if(!r.ok)throw new Error(r.status===401?t().denied:(data&&data.error)||text||r.status);
+return data}
+async function load(){try{const [metrics,inventory]=await Promise.all([api('/api/metrics'),api('/api/cache')]);render(metrics);lastInventory=inventory;renderInventory()}catch(e){$('healthDot').className='dot bad';$('healthText').textContent=t().offline;$('healthMeta').textContent=String(e.message||e)}}
+async function action(fn,success){if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);
+try{const result=await fn();toast(typeof success==='function'?success(result):(success||t().done));await load()}catch(e){toast(`${t().failed}: ${e.message||e}`,true)}
+finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
+const post=(path,body)=>api(path,{method:'POST',body:JSON.stringify(body||{})});
+$('pauseBtn').onclick=()=>action(()=>post(lastData&&lastData.cache_paused?'/api/cache/resume':'/api/cache/pause'));
+$('verifyAllBtn').onclick=()=>{if(confirm(t().confirmVerifyAll))action(()=>post('/api/cache/verify-all'),r=>`${t().checked}: ${num(r.checked)} · OK ${num(r.verified+r.legacy_backfilled)} · ${t().corruptRemoved}: ${num(r.corrupt_removed)}`)};
+$('pruneBtn').onclick=()=>action(()=>post('/api/cache/prune'),r=>`${t().removed}: ${num(r.removed_objects)}`);
+$('clearBtn').onclick=()=>{if(confirm(t().confirmClear))action(()=>post('/api/cache/clear',{confirm:true,keep_pinned:$('keepPinned').checked}),r=>`${t().removed}: ${num(r.removed_objects)}`)};
+$('resetBtn').onclick=()=>{if(confirm(t().confirmReset))action(()=>post('/api/metrics/reset',{confirm:true}))};
+$('inventory').addEventListener('click',e=>{const btn=e.target.closest('button[data-action]');if(!btn)return;const key=btn.dataset.key;
+if(btn.dataset.action==='verify')action(()=>post(`/api/cache/${key}/verify`),r=>`${t().checked}: ${r.integrity}`);
+if(btn.dataset.action==='pin')action(()=>post(`/api/cache/${key}/pin`,{pinned:btn.dataset.pinned!=='1'}));
+if(btn.dataset.action==='delete'&&confirm(t().confirmDelete))action(()=>api(`/api/cache/${key}`,{method:'DELETE'}),()=>t().removed)});
+$('inventorySearch').addEventListener('input',renderInventory);
+$('activitySearch').addEventListener('input',()=>preserveScroll(['activity'],renderActivity));
+$('activityFilter').addEventListener('change',()=>preserveScroll(['activity'],renderActivity));
+$('langBtn').onclick=()=>{lang=lang==='fa'?'en':'fa';applyChrome();if(lastData)render(lastData);renderInventory()};
 $('themeBtn').onclick=()=>{theme=theme==='dark'?'light':'dark';applyChrome()};
 $('refreshBtn').onclick=load;
-applyChrome();load();setInterval(load,5000);
+applyChrome();load();
+setInterval(()=>{if($('autoRefresh').checked&&!document.hidden&&!busy)load()},5000);
 </script>
 </body>
 </html>
