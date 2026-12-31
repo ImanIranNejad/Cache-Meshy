@@ -585,11 +585,30 @@ fn fetch_upstream(
     cache_key: Option<&CacheKey>,
 ) -> io::Result<(u16, u64, bool)> {
     let timeout = Duration::from_secs(state.config.upstream_timeout_seconds);
-    let address = (host, state.config.upstream_port)
+    let addresses: Vec<_> = (host, state.config.upstream_port)
         .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| invalid("upstream host did not resolve"))?;
-    let mut upstream = TcpStream::connect_timeout(&address, timeout)?;
+        .collect();
+    if addresses.is_empty() {
+        return Err(invalid("upstream host did not resolve"));
+    }
+    // Microsoft CDN names answer with both A and AAAA records. On an
+    // IPv4-only LAN the first address may be unreachable IPv6, so try
+    // every resolved address instead of failing on the first one.
+    let mut upstream = None;
+    let mut last_error = None;
+    for address in &addresses {
+        match TcpStream::connect_timeout(address, timeout) {
+            Ok(stream) => {
+                upstream = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let mut upstream = match upstream {
+        Some(stream) => stream,
+        None => return Err(last_error.expect("at least one address was tried")),
+    };
     upstream.set_read_timeout(Some(timeout))?;
     upstream.set_write_timeout(Some(timeout))?;
 
@@ -640,6 +659,10 @@ fn fetch_upstream(
         "last-modified",
         "content-range",
         "accept-ranges",
+        // Without Location a CDN redirect reaches the client as a dead
+        // 3xx with nowhere to go; the redirect itself is never stored.
+        "location",
+        "content-disposition",
     ] {
         if let Some(value) = headers.get(name) {
             response_head.push_str(&format!("{}: {}\r\n", title_case(name), value));

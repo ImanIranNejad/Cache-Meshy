@@ -26,6 +26,8 @@ Streaming from a partially filled object is not implemented yet.
 
 - GET and HEAD only; request bodies and CONNECT/HTTPS interception are rejected.
 - Partial Range misses are forwarded, not stored as partial objects.
+- Upstream redirects are forwarded with their `Location` header and are
+  never stored; the client then requests the target directly.
 - Chunked or encoded responses can pass through but are not stored.
 - Windows Update metadata and many Microsoft services use HTTPS and are not
   intercepted. Only eligible HTTP payloads can be cached.

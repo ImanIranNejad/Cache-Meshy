@@ -56,12 +56,21 @@ released_at = "2026-01-01"
             let mut stream = stream.unwrap();
             counter.fetch_add(1, Ordering::Relaxed);
             let mut buffer = [0_u8; 4096];
-            let _ = stream.read(&mut buffer);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123456789",
-                )
-                .unwrap();
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request_text = String::from_utf8_lossy(&buffer[..read]);
+            if request_text.contains("/redirect") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/update.cab\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            } else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123456789",
+                    )
+                    .unwrap();
+            }
         }
     });
 
@@ -147,6 +156,18 @@ released_at = "2026-01-01"
     assert!(metrics.contains("\"software_stored_bytes\":3"), "{metrics}");
     assert!(!metrics.contains("secret"), "{metrics}");
     assert!(root.join("metrics.json").exists());
+
+    // A CDN redirect must reach the client with its Location intact,
+    // otherwise the download dies on a 3xx with nowhere to go.
+    let redirect = request(
+        proxy_address,
+        "GET http://127.0.0.1/redirect HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(redirect.contains("302 Found"), "{redirect}");
+    assert!(
+        redirect.contains("Location: http://127.0.0.1/update.cab"),
+        "{redirect}"
+    );
 
     let log = fs::read_to_string(root.join("observations.jsonl")).unwrap();
     assert!(log.contains("MISS-STORED"), "{log}");
