@@ -1,6 +1,7 @@
 use crate::allowlist::{is_allowed, normalize_host};
 use crate::cache_key::{redacted_path_and_query, CacheKey};
 use crate::config::{parse_prefetch_url, parse_time_of_day, Config, UnknownHostPolicy};
+use crate::disk::{dir_size_bounded, file_size, filesystem_for};
 use crate::maintenance::{is_due, local_clock, next_run_label, NightlyStatus};
 use crate::metrics::{ActivityEvent, Metrics};
 use crate::observation::{Observation, ObservationLog};
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenerKind {
@@ -44,6 +45,7 @@ pub struct AppState {
     nightly_running: AtomicBool,
     restart_enabled: AtomicBool,
     restart_requested: AtomicBool,
+    disk_cache: Mutex<Option<(Instant, serde_json::Value)>>,
 }
 
 impl AppState {
@@ -84,6 +86,7 @@ impl AppState {
             nightly_running: AtomicBool::new(false),
             restart_enabled: AtomicBool::new(restart_enabled),
             restart_requested: AtomicBool::new(false),
+            disk_cache: Mutex::new(None),
         }
     }
 
@@ -1270,6 +1273,10 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
             }),
         );
         object.insert(
+            "disk".to_owned(),
+            disk_json(state, &config, cached_bytes, software_stored_bytes),
+        );
+        object.insert(
             "cached_objects".to_owned(),
             serde_json::json!(cached_objects),
         );
@@ -1303,6 +1310,103 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
             "requests".to_owned(),
             serde_json::json!(snapshot.counters.total_requests),
         );
+    }
+    value
+}
+
+fn disk_json(
+    state: &AppState,
+    config: &Config,
+    microsoft_bytes: u64,
+    software_bytes: u64,
+) -> serde_json::Value {
+    // Directory walks + df are cached for 30s; the panel refreshes every 5s.
+    if let Ok(cache) = state.disk_cache.lock() {
+        if let Some((at, value)) = &*cache {
+            if at.elapsed() < Duration::from_secs(30) {
+                return value.clone();
+            }
+        }
+    }
+    let cache_tree = dir_size_bounded(&config.cache_dir, 200_000);
+    let software_tree = dir_size_bounded(&config.software_dir, 200_000);
+    let other_files = file_size(&config.metrics_path)
+        + file_size(&config.observation_log)
+        + file_size(&config.catalog_path);
+    let app_total = cache_tree + software_tree + other_files;
+    let other_app = app_total.saturating_sub(microsoft_bytes + software_bytes);
+
+    let cache_fs = filesystem_for(&config.cache_dir);
+    let software_fs = filesystem_for(&config.software_dir);
+    let same = match (&cache_fs, &software_fs) {
+        (Some(a), Some(b)) => a.filesystem == b.filesystem && a.mount_point == b.mount_point,
+        _ => false,
+    };
+    let mut disks = Vec::new();
+    let mut push_disk = |info: &Option<crate::disk::FilesystemInfo>,
+                         roles: Vec<&str>,
+                         app_bytes: u64,
+                         path: &Path| {
+        let (total, used, available) = match info {
+            Some(i) => (
+                Some(i.total_bytes),
+                Some(i.used_bytes),
+                Some(i.available_bytes),
+            ),
+            None => (None, None, None),
+        };
+        let pct = |n: u64| {
+            total
+                .filter(|t| *t > 0)
+                .map(|t| n as f64 * 100.0 / t as f64)
+        };
+        disks.push(serde_json::json!({
+            "roles": roles,
+            "path": path.display().to_string(),
+            "filesystem": info.as_ref().map(|i| i.filesystem.clone()),
+            "mount_point": info.as_ref().map(|i| i.mount_point.clone()),
+            "total_bytes": total,
+            "used_bytes": used,
+            "available_bytes": available,
+            "used_percent": used.and_then(pct),
+            "app_bytes": app_bytes,
+            "app_percent_of_disk": pct(app_bytes),
+            "app_percent_of_used": used.filter(|u| *u > 0).map(|u| app_bytes as f64 * 100.0 / u as f64),
+            "other_used_bytes": used.map(|u| u.saturating_sub(app_bytes)),
+        }));
+    };
+    if same {
+        push_disk(
+            &cache_fs,
+            vec!["cache", "software"],
+            app_total,
+            &config.cache_dir,
+        );
+    } else {
+        push_disk(
+            &cache_fs,
+            vec!["cache"],
+            cache_tree + other_files,
+            &config.cache_dir,
+        );
+        push_disk(
+            &software_fs,
+            vec!["software"],
+            software_tree,
+            &config.software_dir,
+        );
+    }
+    let value = serde_json::json!({
+        "disks": disks,
+        "app_bytes": app_total,
+        "breakdown": {
+            "microsoft_cache_bytes": microsoft_bytes,
+            "software_bytes": software_bytes,
+            "other_app_bytes": other_app,
+        },
+    });
+    if let Ok(mut cache) = state.disk_cache.lock() {
+        *cache = Some((Instant::now(), value.clone()));
     }
     value
 }

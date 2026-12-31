@@ -152,6 +152,12 @@ released_at = "2026-01-01"
     assert!(metrics.contains("\"bytes_from_upstream\":10"), "{metrics}");
     assert!(metrics.contains("\"estimated_saved_bytes\":4"), "{metrics}");
     assert!(metrics.contains("\"cached_bytes\":10"), "{metrics}");
+    assert!(metrics.contains("\"disk\""), "{metrics}");
+    assert!(metrics.contains("\"app_bytes\""), "{metrics}");
+    assert!(
+        metrics.contains("\"microsoft_cache_bytes\":10"),
+        "{metrics}"
+    );
     assert!(metrics.contains("\"software_downloads\":1"), "{metrics}");
     assert!(metrics.contains("\"software_stored_bytes\":3"), "{metrics}");
     assert!(!metrics.contains("secret"), "{metrics}");

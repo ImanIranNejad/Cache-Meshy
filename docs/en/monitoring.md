@@ -160,3 +160,4 @@ Honest limit: a Linux cache cannot run the Windows Update client or know
 each PC's future KB/driver payload URLs. Those are still filled by the
 first PC that downloads them; every other PC then gets a HIT. Prefetch is
 only for stable URLs you configure explicitly — the default list is empty.
+The storage section also shows the underlying disk (total, used and free) with a stacked bar highlighting how much of the disk Cache-Meshy itself occupies, split into Microsoft cache, software repository, and quarantine/temp/other app data. If cache and software live on different filesystems, both disks are shown.

@@ -66,3 +66,4 @@ Open `http://<cache-vm-ip>:8080/` for the monitoring panel. From another LAN
 PC, replace `127.0.0.1` with the VM fixed IP. If health works
 locally but not from the LAN, check the VM firewall and whether the PCs are on
 the same LAN/VLAN.
+Release assets are named `cache-meshy-linux-x86_64` and `cache-meshy-linux-aarch64`, published together with a `SHA256SUMS` file in standard `sha256sum` format (`<sha256>  <filename>` per line). The installer downloads the asset matching the machine architecture from the latest release and refuses it if checksum verification fails.
