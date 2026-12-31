@@ -1,6 +1,7 @@
 use crate::allowlist::{is_allowed, normalize_host};
 use crate::cache_key::{redacted_path_and_query, CacheKey};
-use crate::config::{Config, UnknownHostPolicy};
+use crate::config::{parse_prefetch_url, parse_time_of_day, Config, UnknownHostPolicy};
+use crate::maintenance::{is_due, local_clock, next_run_label, NightlyStatus};
 use crate::metrics::{ActivityEvent, Metrics};
 use crate::observation::{Observation, ObservationLog};
 use crate::panel::PANEL_HTML;
@@ -11,9 +12,9 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -23,28 +24,78 @@ pub enum ListenerKind {
     Management,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct RuntimeState {
+    cache_stopped: bool,
+    nightly: NightlyStatus,
+}
+
 pub struct AppState {
-    pub config: Config,
+    config: RwLock<Config>,
+    config_path: Option<PathBuf>,
+    runtime_state_path: PathBuf,
     pub store: Store,
     pub observations: ObservationLog,
     fills: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub metrics: Metrics,
     cache_paused: AtomicBool,
+    nightly: Mutex<NightlyStatus>,
+    nightly_running: AtomicBool,
+    restart_enabled: AtomicBool,
+    restart_requested: AtomicBool,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        Self::with_options(config, None, false)
+    }
+
+    pub fn with_options(
+        config: Config,
+        config_path: Option<PathBuf>,
+        restart_enabled: bool,
+    ) -> Self {
         let store = Store::new(config.cache_dir.clone());
         let observations = ObservationLog::new(config.observation_log.clone());
         let metrics = Metrics::load(config.metrics_path.clone());
+        let runtime_state_path = config
+            .metrics_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.join("service-state.json"))
+            .unwrap_or_else(|| PathBuf::from("service-state.json"));
+        let runtime: RuntimeState = fs::read(&runtime_state_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut nightly = runtime.nightly;
+        nightly.running = false;
         Self {
-            config,
+            config: RwLock::new(config),
+            config_path,
+            runtime_state_path,
             store,
             observations,
             fills: Mutex::new(HashMap::new()),
             metrics,
-            cache_paused: AtomicBool::new(false),
+            cache_paused: AtomicBool::new(runtime.cache_stopped),
+            nightly: Mutex::new(nightly),
+            nightly_running: AtomicBool::new(false),
+            restart_enabled: AtomicBool::new(restart_enabled),
+            restart_requested: AtomicBool::new(false),
         }
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn replace_config(&self, config: Config) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
     pub fn cache_paused(&self) -> bool {
@@ -53,6 +104,58 @@ impl AppState {
 
     pub fn set_cache_paused(&self, paused: bool) {
         self.cache_paused.store(paused, Ordering::Relaxed);
+        self.persist_runtime_state();
+    }
+
+    fn nightly_status(&self) -> NightlyStatus {
+        self.nightly
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn update_nightly(&self, status: NightlyStatus) {
+        *self.nightly.lock().unwrap_or_else(|e| e.into_inner()) = status;
+        self.persist_runtime_state();
+    }
+
+    fn persist_runtime_state(&self) {
+        let runtime = RuntimeState {
+            cache_stopped: self.cache_paused(),
+            nightly: self.nightly_status(),
+        };
+        if let Some(parent) = self.runtime_state_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let temp = self
+            .runtime_state_path
+            .with_extension(format!("json.tmp-{}", std::process::id()));
+        let written = (|| -> io::Result<()> {
+            let mut file = File::create(&temp)?;
+            file.write_all(&serde_json::to_vec_pretty(&runtime).map_err(io::Error::other)?)?;
+            file.sync_all()?;
+            fs::rename(&temp, &self.runtime_state_path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+    }
+
+    fn request_restart(&self) -> bool {
+        self.restart_requested.store(true, Ordering::Relaxed);
+        if self.restart_enabled.load(Ordering::Relaxed) {
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(400));
+                // systemd Restart=always relaunches the service. Outside
+                // systemd this simply exits, which the docs call out.
+                std::process::exit(0);
+            });
+            true
+        } else {
+            false
+        }
     }
 
     fn fill_lock(&self, key: &CacheKey) -> Arc<Mutex<()>> {
@@ -65,18 +168,50 @@ impl AppState {
 }
 
 pub fn serve(config: Config) -> io::Result<()> {
+    serve_with_config_path(config, None)
+}
+
+pub fn serve_with_config_path(config: Config, config_path: Option<PathBuf>) -> io::Result<()> {
     fs::create_dir_all(&config.cache_dir)?;
     fs::create_dir_all(&config.software_dir)?;
-    let state = Arc::new(AppState::new(config));
-    let proxy = TcpListener::bind(state.config.proxy_listen)?;
-    let management = TcpListener::bind(state.config.management_listen)?;
+    let proxy_listen = config.proxy_listen;
+    let management_listen = config.management_listen;
+    let state = Arc::new(AppState::with_options(config, config_path, true));
+    let proxy = TcpListener::bind(proxy_listen)?;
+    let management = TcpListener::bind(management_listen)?;
     eprintln!(
         "cache-meshy proxy listening on {}, management on {}",
-        state.config.proxy_listen, state.config.management_listen
+        proxy_listen, management_listen
     );
+    let scheduler_state = state.clone();
+    thread::spawn(move || nightly_scheduler(scheduler_state));
     let management_state = state.clone();
     thread::spawn(move || accept_loop(management, management_state, ListenerKind::Management));
     accept_loop(proxy, state, ListenerKind::Proxy)
+}
+
+fn nightly_scheduler(state: Arc<AppState>) {
+    loop {
+        thread::sleep(Duration::from_secs(20));
+        let config = state.config();
+        if !config.nightly.enabled || state.nightly_running.load(Ordering::Relaxed) {
+            continue;
+        }
+        let Ok(configured) = parse_time_of_day(&config.nightly.time) else {
+            continue;
+        };
+        let clock = local_clock();
+        if is_due(
+            &clock,
+            configured,
+            &state.nightly_status().last_scheduled_date,
+        ) {
+            let mut status = state.nightly_status();
+            status.last_scheduled_date = clock.date.clone();
+            state.update_nightly(status);
+            start_nightly(state.clone(), true);
+        }
+    }
 }
 
 pub fn accept_loop(
@@ -176,7 +311,7 @@ fn read_request(stream: &TcpStream, allow_body: bool) -> io::Result<Option<Reque
 
 fn handle_connection(
     mut stream: TcpStream,
-    state: &AppState,
+    state: &Arc<AppState>,
     kind: ListenerKind,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -207,7 +342,7 @@ fn handle_connection(
 
 fn handle_management(
     stream: &mut TcpStream,
-    state: &AppState,
+    state: &Arc<AppState>,
     request: &Request,
 ) -> io::Result<()> {
     let path = request.target.split('?').next().unwrap_or("/");
@@ -291,10 +426,11 @@ fn handle_management(
                 Ok(body) => body,
                 Err(error) => return send_json_error(stream, 400, &error),
             };
+            let config = state.config();
             let quota = match body.get("quota_bytes") {
-                None | Some(serde_json::Value::Null) => state.config.quotas.microsoft_bytes,
+                None | Some(serde_json::Value::Null) => config.quotas.microsoft_bytes,
                 Some(value) => match value.as_u64() {
-                    Some(quota) if quota <= state.config.quotas.total_bytes => quota,
+                    Some(quota) if quota <= config.quotas.total_bytes => quota,
                     _ => return send_json_error(stream, 400, "invalid quota_bytes"),
                 },
             };
@@ -347,6 +483,56 @@ fn handle_management(
             state.metrics.reset();
             send_json(stream, 200, &serde_json::json!({"ok": true}), false)
         }
+        ("GET", "/api/settings") => send_json(stream, 200, &settings_json(state), false),
+        ("POST", "/api/settings") => handle_settings_update(stream, state, request),
+        ("POST", "/api/service/stop") => {
+            state.set_cache_paused(true);
+            send_json(
+                stream,
+                200,
+                &serde_json::json!({"ok": true, "cache_stopped": true, "cache_paused": true}),
+                false,
+            )
+        }
+        ("POST", "/api/service/start") => {
+            state.set_cache_paused(false);
+            send_json(
+                stream,
+                200,
+                &serde_json::json!({"ok": true, "cache_stopped": false, "cache_paused": false}),
+                false,
+            )
+        }
+        ("POST", "/api/service/restart") => {
+            let body = match json_body(request) {
+                Ok(body) => body,
+                Err(error) => return send_json_error(stream, 400, &error),
+            };
+            if body.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                return send_json_error(stream, 400, "confirm:true is required");
+            }
+            let will_exit = state.request_restart();
+            send_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "restart_requested": true,
+                    "process_will_exit": will_exit,
+                }),
+                false,
+            )
+        }
+        ("GET", "/api/nightly") => send_json(stream, 200, &nightly_json(state), false),
+        ("POST", "/api/nightly/run") => {
+            let started = start_nightly(state.clone(), false);
+            send_json(
+                stream,
+                if started { 202 } else { 200 },
+                &serde_json::json!({"ok": true, "started": started, "already_running": !started}),
+                false,
+            )
+        }
         _ if path.starts_with("/software/") && (request.method == "GET" || request.method == "HEAD") => {
             serve_software(stream, state, request, path)
         }
@@ -355,6 +541,479 @@ fn handle_management(
         }
         _ => send_json_error(stream, 404, "not found"),
     }
+}
+
+fn settings_json(state: &AppState) -> serde_json::Value {
+    let config = state.config();
+    serde_json::json!({
+        "ok": true,
+        "setup_completed": config.setup_completed,
+        "config_path": state.config_path.as_ref().map(|p| p.display().to_string()),
+        "quotas": {
+            "microsoft_bytes": config.quotas.microsoft_bytes,
+            "software_bytes": config.quotas.software_bytes,
+            "total_bytes": config.quotas.total_bytes,
+        },
+        "unknown_host_policy": match config.unknown_host_policy {
+            UnknownHostPolicy::Passthrough => "passthrough",
+            UnknownHostPolicy::Reject => "reject",
+        },
+        "management_token_set": config.management_token.is_some(),
+        "upstream_timeout_seconds": config.upstream_timeout_seconds,
+        "microsoft_hosts": config.microsoft_hosts,
+        "background_downloads": {
+            "max_concurrent": config.background_downloads.max_concurrent,
+            "max_bytes_per_second": config.background_downloads.max_bytes_per_second,
+        },
+        "nightly": {
+            "enabled": config.nightly.enabled,
+            "time": config.nightly.time,
+            "prefetch_urls": config.nightly.prefetch_urls,
+            "refresh_recent": config.nightly.refresh_recent,
+            "refresh_limit": config.nightly.refresh_limit,
+            "verify_all": config.nightly.verify_all,
+            "prune_to_quota": config.nightly.prune_to_quota,
+            "cleanup_tmp_after_hours": config.nightly.cleanup_tmp_after_hours,
+            "cleanup_quarantine_after_days": config.nightly.cleanup_quarantine_after_days,
+        },
+        "cache_stopped": state.cache_paused(),
+    })
+}
+
+fn nightly_json(state: &AppState) -> serde_json::Value {
+    let config = state.config();
+    let status = state.nightly_status();
+    let next_run = if config.nightly.enabled {
+        parse_time_of_day(&config.nightly.time)
+            .map(|configured| next_run_label(&local_clock(), configured))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    serde_json::json!({
+        "ok": true,
+        "enabled": config.nightly.enabled,
+        "time": config.nightly.time,
+        "next_run": next_run,
+        "running": state.nightly_running.load(Ordering::Relaxed),
+        "last_started_at": status.last_started_at,
+        "last_finished_at": status.last_finished_at,
+        "last_result": status.last_result,
+        "prefetch_checked": status.prefetch_checked,
+        "prefetch_stored": status.prefetch_stored,
+        "prefetch_skipped_cached": status.prefetch_skipped_cached,
+        "refresh_checked": status.refresh_checked,
+        "refresh_stale_removed": status.refresh_stale_removed,
+        "verified": status.verified,
+        "corrupt_removed": status.corrupt_removed,
+        "pruned_objects": status.pruned_objects,
+        "pruned_bytes": status.pruned_bytes,
+        "tmp_removed": status.tmp_removed,
+        "quarantine_removed": status.quarantine_removed,
+        "errors": status.errors,
+    })
+}
+
+fn handle_settings_update(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    request: &Request,
+) -> io::Result<()> {
+    let body = match json_body(request) {
+        Ok(body) => body,
+        Err(error) => return send_json_error(stream, 400, &error),
+    };
+    let mut config = state.config();
+    let mut restart_required = false;
+
+    if let Some(value) = body.get("setup_completed") {
+        match value.as_bool() {
+            Some(v) => config.setup_completed = v,
+            None => return send_json_error(stream, 400, "setup_completed must be boolean"),
+        }
+    }
+    if let Some(quotas) = body.get("quotas") {
+        for (field, target) in [
+            ("microsoft_bytes", &mut config.quotas.microsoft_bytes),
+            ("software_bytes", &mut config.quotas.software_bytes),
+            ("total_bytes", &mut config.quotas.total_bytes),
+        ] {
+            if let Some(value) = quotas.get(field) {
+                match value.as_u64() {
+                    Some(v) if v > 0 => *target = v,
+                    _ => return send_json_error(stream, 400, "quota values must be positive"),
+                }
+            }
+        }
+    }
+    if let Some(value) = body.get("unknown_host_policy") {
+        match value.as_str() {
+            Some("passthrough") => config.unknown_host_policy = UnknownHostPolicy::Passthrough,
+            Some("reject") => config.unknown_host_policy = UnknownHostPolicy::Reject,
+            _ => return send_json_error(stream, 400, "invalid unknown_host_policy"),
+        }
+    }
+    if let Some(value) = body.get("upstream_timeout_seconds") {
+        match value.as_u64() {
+            Some(v) if (1..=600).contains(&v) => config.upstream_timeout_seconds = v,
+            _ => return send_json_error(stream, 400, "invalid upstream_timeout_seconds"),
+        }
+    }
+    // Token: absent = keep, null/"" with clear flag = remove, string = set.
+    if body.get("clear_management_token").and_then(|v| v.as_bool()) == Some(true) {
+        config.management_token = None;
+    } else if let Some(value) = body.get("management_token") {
+        match value.as_str() {
+            Some(token) if !token.trim().is_empty() => {
+                config.management_token = Some(token.trim().to_owned())
+            }
+            _ => return send_json_error(stream, 400, "management_token must not be empty"),
+        }
+    }
+    if let Some(background) = body.get("background_downloads") {
+        if let Some(value) = background.get("max_concurrent") {
+            match value.as_u64() {
+                Some(v) if (1..=8).contains(&v) => {
+                    config.background_downloads.max_concurrent = v as usize
+                }
+                _ => return send_json_error(stream, 400, "invalid max_concurrent"),
+            }
+        }
+        if let Some(value) = background.get("max_bytes_per_second") {
+            match value.as_u64() {
+                Some(v) => config.background_downloads.max_bytes_per_second = v,
+                None => return send_json_error(stream, 400, "invalid max_bytes_per_second"),
+            }
+        }
+    }
+    if let Some(nightly) = body.get("nightly") {
+        if let Some(value) = nightly.get("enabled") {
+            match value.as_bool() {
+                Some(v) => config.nightly.enabled = v,
+                None => return send_json_error(stream, 400, "nightly.enabled must be boolean"),
+            }
+        }
+        if let Some(value) = nightly.get("time") {
+            match value.as_str() {
+                Some(v) => config.nightly.time = v.to_owned(),
+                None => return send_json_error(stream, 400, "nightly.time must be HH:MM"),
+            }
+        }
+        if let Some(value) = nightly.get("prefetch_urls") {
+            let Some(items) = value.as_array() else {
+                return send_json_error(stream, 400, "nightly.prefetch_urls must be an array");
+            };
+            let mut urls = Vec::new();
+            for item in items {
+                match item.as_str() {
+                    Some(url) if !url.trim().is_empty() => urls.push(url.trim().to_owned()),
+                    _ => return send_json_error(stream, 400, "invalid prefetch URL"),
+                }
+            }
+            config.nightly.prefetch_urls = urls;
+        }
+        for (field, target) in [
+            ("refresh_recent", &mut config.nightly.refresh_recent),
+            ("verify_all", &mut config.nightly.verify_all),
+            ("prune_to_quota", &mut config.nightly.prune_to_quota),
+        ] {
+            if let Some(value) = nightly.get(field) {
+                match value.as_bool() {
+                    Some(v) => *target = v,
+                    None => return send_json_error(stream, 400, "nightly toggles must be boolean"),
+                }
+            }
+        }
+        if let Some(value) = nightly.get("refresh_limit") {
+            match value.as_u64() {
+                Some(v) if v <= 200 => config.nightly.refresh_limit = v as usize,
+                _ => return send_json_error(stream, 400, "invalid nightly.refresh_limit"),
+            }
+        }
+        if let Some(value) = nightly.get("cleanup_tmp_after_hours") {
+            match value.as_u64() {
+                Some(v) => config.nightly.cleanup_tmp_after_hours = v,
+                None => return send_json_error(stream, 400, "invalid cleanup_tmp_after_hours"),
+            }
+        }
+        if let Some(value) = nightly.get("cleanup_quarantine_after_days") {
+            match value.as_u64() {
+                Some(v) => config.nightly.cleanup_quarantine_after_days = v,
+                None => {
+                    return send_json_error(stream, 400, "invalid cleanup_quarantine_after_days")
+                }
+            }
+        }
+    }
+    // Fields the panel does not edit today: if a client sends different
+    // values they are persisted but need a restart to take effect.
+    if let Some(value) = body.get("microsoft_hosts") {
+        if let Some(items) = value.as_array() {
+            let hosts: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect();
+            if hosts.len() != items.len() || hosts.is_empty() {
+                return send_json_error(stream, 400, "invalid microsoft_hosts");
+            }
+            if hosts != config.microsoft_hosts {
+                restart_required = true;
+            }
+            config.microsoft_hosts = hosts;
+        }
+    }
+
+    if let Err(error) = config.validate() {
+        return send_json_error(stream, 400, &error);
+    }
+    let persisted = match &state.config_path {
+        Some(path) => match config.save_atomic(path) {
+            Ok(()) => true,
+            Err(error) => return send_json_error(stream, 500, &error),
+        },
+        None => false,
+    };
+    // Runtime-apply everything the panel edits; listeners/paths/hosts in
+    // the file only change on restart (hosts flagged above).
+    let runtime_hosts = state.config().microsoft_hosts;
+    let mut runtime = config.clone();
+    if restart_required {
+        runtime.microsoft_hosts = runtime_hosts;
+    }
+    state.replace_config(runtime);
+    if config.nightly.prune_to_quota {
+        let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
+    }
+    let restart = body.get("restart").and_then(|v| v.as_bool()) == Some(true);
+    let will_exit = if restart {
+        state.request_restart()
+    } else {
+        false
+    };
+    send_json(
+        stream,
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "persisted": persisted,
+            "applied": true,
+            "restart_required": restart_required,
+            "restart_requested": restart,
+            "process_will_exit": will_exit,
+            "settings": settings_json(state),
+        }),
+        false,
+    )
+}
+
+fn start_nightly(state: Arc<AppState>, scheduled: bool) -> bool {
+    if state
+        .nightly_running
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    thread::spawn(move || {
+        run_nightly(&state, scheduled);
+        state.nightly_running.store(false, Ordering::Relaxed);
+    });
+    true
+}
+
+fn run_nightly(state: &AppState, scheduled: bool) {
+    let config = state.config();
+    let mut status = state.nightly_status();
+    status.running = true;
+    status.last_started_at = now();
+    status.last_result = if scheduled {
+        "running (scheduled)".to_owned()
+    } else {
+        "running (manual)".to_owned()
+    };
+    status.prefetch_checked = 0;
+    status.prefetch_stored = 0;
+    status.prefetch_skipped_cached = 0;
+    status.refresh_checked = 0;
+    status.refresh_stale_removed = 0;
+    status.verified = 0;
+    status.corrupt_removed = 0;
+    status.pruned_objects = 0;
+    status.pruned_bytes = 0;
+    status.tmp_removed = 0;
+    status.quarantine_removed = 0;
+    status.errors = 0;
+    state.update_nightly(status.clone());
+
+    // 1) Prefetch explicitly configured allowlisted URLs. This cannot
+    //    discover a PC's future KB/driver payloads; the first PC still
+    //    fills those, then every other PC hits.
+    if !state.cache_paused() {
+        for url in &config.nightly.prefetch_urls {
+            status.prefetch_checked += 1;
+            match prefetch_url(state, &config, url) {
+                Ok(true) => status.prefetch_stored += 1,
+                Ok(false) => status.prefetch_skipped_cached += 1,
+                Err(error) => {
+                    status.errors += 1;
+                    eprintln!("nightly prefetch failed for {url}: {error}");
+                }
+            }
+        }
+    }
+
+    // 2) Revalidate recent objects with HEAD where the stored path is
+    //    usable (signed/redacted paths cannot be reconstructed). Stale
+    //    objects are removed so the next client refetches fresh bytes.
+    if config.nightly.refresh_recent && config.nightly.refresh_limit > 0 {
+        let mut objects = state.store.list().unwrap_or_default();
+        objects.sort_by_key(|a| std::cmp::Reverse(a.last_accessed_at));
+        for meta in objects.into_iter().take(config.nightly.refresh_limit) {
+            if meta.path_and_query.contains("REDACTED")
+                || !is_allowed(&config.microsoft_hosts, &meta.host)
+            {
+                continue;
+            }
+            status.refresh_checked += 1;
+            match head_upstream(state, &config, &meta.host, &meta.path_and_query) {
+                Ok((status_code, headers)) => {
+                    let length_changed = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some_and(|len| len != meta.length);
+                    let etag_changed = match (&meta.etag, headers.get("etag")) {
+                        (Some(old), Some(new)) => old != new,
+                        _ => false,
+                    };
+                    if (status_code == 404 || status_code == 410 || length_changed || etag_changed)
+                        && state
+                            .store
+                            .delete(&CacheKey(meta.key.clone()))
+                            .unwrap_or(false)
+                    {
+                        status.refresh_stale_removed += 1;
+                    }
+                }
+                Err(_) => status.errors += 1,
+            }
+        }
+    }
+
+    // 3) Integrity, LRU prune to quota, stale tmp/quarantine cleanup.
+    if config.nightly.verify_all {
+        match state.store.verify_all() {
+            Ok(outcome) => {
+                status.verified = outcome.verified + outcome.legacy_backfilled;
+                status.corrupt_removed = outcome.corrupt_removed;
+                state.metrics.record_integrity_counts(
+                    outcome.verified,
+                    outcome.legacy_backfilled,
+                    outcome.corrupt_removed,
+                );
+            }
+            Err(_) => status.errors += 1,
+        }
+    }
+    if config.nightly.prune_to_quota {
+        match state
+            .store
+            .prune_to_quota_outcome(config.quotas.microsoft_bytes)
+        {
+            Ok(outcome) => {
+                status.pruned_objects = outcome.objects;
+                status.pruned_bytes = outcome.bytes;
+            }
+            Err(_) => status.errors += 1,
+        }
+    }
+    match state.store.cleanup_old(
+        config.nightly.cleanup_tmp_after_hours.saturating_mul(3600),
+        config
+            .nightly
+            .cleanup_quarantine_after_days
+            .saturating_mul(86_400),
+    ) {
+        Ok((tmp, quarantine)) => {
+            status.tmp_removed = tmp;
+            status.quarantine_removed = quarantine;
+        }
+        Err(_) => status.errors += 1,
+    }
+
+    status.running = false;
+    status.last_finished_at = now();
+    status.last_result = if status.errors == 0 {
+        "ok".to_owned()
+    } else {
+        format!("completed with {} error(s)", status.errors)
+    };
+    state.update_nightly(status);
+}
+
+fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool> {
+    let (host, path) = parse_prefetch_url(url).map_err(|e| invalid(&e))?;
+    if !is_allowed(&config.microsoft_hosts, &host) {
+        return Err(invalid("prefetch host is not allowlisted"));
+    }
+    let key = CacheKey::new("microsoft", &host, &path, None);
+    if state.store.verify(&key)?.status == VerifyStatus::Verified
+        || state.store.get(&key)?.is_some()
+    {
+        return Ok(false);
+    }
+    let request = Request {
+        method: "GET".to_owned(),
+        target: path.clone(),
+        headers: HashMap::new(),
+        body: Vec::new(),
+    };
+    let mut sink = io::sink();
+    let (_status, _sent, stored) = fetch_upstream(
+        &mut sink,
+        state,
+        &request,
+        &host,
+        &path,
+        Some(&key),
+        config.background_downloads.max_bytes_per_second,
+    )?;
+    Ok(stored)
+}
+
+fn head_upstream(
+    _state: &AppState,
+    config: &Config,
+    host: &str,
+    path: &str,
+) -> io::Result<(u16, HashMap<String, String>)> {
+    let timeout = Duration::from_secs(config.upstream_timeout_seconds);
+    let addresses: Vec<_> = (host, config.upstream_port).to_socket_addrs()?.collect();
+    let mut last_error = None;
+    let mut upstream = None;
+    for address in &addresses {
+        match TcpStream::connect_timeout(address, timeout) {
+            Ok(stream) => {
+                upstream = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let mut upstream = match upstream {
+        Some(stream) => stream,
+        None => return Err(last_error.unwrap_or_else(|| invalid("upstream host did not resolve"))),
+    };
+    upstream.set_read_timeout(Some(timeout))?;
+    upstream.set_write_timeout(Some(timeout))?;
+    upstream.write_all(
+        format!(
+            "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )?;
+    let mut reader = BufReader::new(upstream);
+    let (status, _reason, headers) = read_response_head(&mut reader)?;
+    Ok((status, headers))
 }
 
 fn handle_cache_object(
@@ -452,6 +1111,7 @@ fn send_json(
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -525,7 +1185,8 @@ fn inventory_json(state: &AppState) -> serde_json::Value {
 }
 
 fn authorized(state: &AppState, request: &Request) -> bool {
-    let Some(expected) = state.config.management_token.as_deref() else {
+    let config = state.config();
+    let Some(expected) = config.management_token.as_deref() else {
         return true;
     };
     request.header("x-cache-meshy-token") == Some(expected)
@@ -536,15 +1197,16 @@ fn authorized(state: &AppState, request: &Request) -> bool {
 }
 
 fn metrics_json(state: &AppState) -> serde_json::Value {
+    let config = state.config();
     let snapshot = state.metrics.snapshot();
-    let catalog = Catalog::load(&state.config.catalog_path).unwrap_or_default();
+    let catalog = Catalog::load(&config.catalog_path).unwrap_or_default();
     let mut software_versions = 0_u64;
     let mut software_files_present = 0_u64;
     let mut software_stored_bytes = 0_u64;
     for app in &catalog.apps {
         for version in &app.versions {
             software_versions += 1;
-            let path = version_path(&state.config.software_dir, app, version);
+            let path = version_path(&config.software_dir, app, version);
             if let Ok(metadata) = fs::metadata(path) {
                 software_files_present += 1;
                 software_stored_bytes += metadata.len();
@@ -575,6 +1237,15 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
             serde_json::json!(state.cache_paused()),
         );
         object.insert(
+            "cache_stopped".to_owned(),
+            serde_json::json!(state.cache_paused()),
+        );
+        object.insert(
+            "setup_completed".to_owned(),
+            serde_json::json!(config.setup_completed),
+        );
+        object.insert("nightly".to_owned(), nightly_json(state));
+        object.insert(
             "integrity".to_owned(),
             serde_json::json!({
                 "hashed_objects": hashed_objects,
@@ -589,13 +1260,13 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
         object.insert(
             "paths".to_owned(),
             serde_json::json!({
-                "cache_dir": state.config.cache_dir.display().to_string(),
-                "objects_dir": state.config.cache_dir.join("objects").display().to_string(),
-                "quarantine_dir": state.config.cache_dir.join("quarantine").display().to_string(),
-                "software_dir": state.config.software_dir.display().to_string(),
-                "catalog_path": state.config.catalog_path.display().to_string(),
-                "metrics_path": state.config.metrics_path.display().to_string(),
-                "observation_log": state.config.observation_log.display().to_string(),
+                "cache_dir": config.cache_dir.display().to_string(),
+                "objects_dir": config.cache_dir.join("objects").display().to_string(),
+                "quarantine_dir": config.cache_dir.join("quarantine").display().to_string(),
+                "software_dir": config.software_dir.display().to_string(),
+                "catalog_path": config.catalog_path.display().to_string(),
+                "metrics_path": config.metrics_path.display().to_string(),
+                "observation_log": config.observation_log.display().to_string(),
             }),
         );
         object.insert(
@@ -622,9 +1293,9 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
         object.insert(
             "quotas".to_owned(),
             serde_json::json!({
-                "microsoft_bytes": state.config.quotas.microsoft_bytes,
-                "software_bytes": state.config.quotas.software_bytes,
-                "total_bytes": state.config.quotas.total_bytes,
+                "microsoft_bytes": config.quotas.microsoft_bytes,
+                "software_bytes": config.quotas.software_bytes,
+                "total_bytes": config.quotas.total_bytes,
             }),
         );
         // Backward-compatible names from the first /status response.
@@ -642,11 +1313,12 @@ fn serve_software(
     request: &Request,
     path: &str,
 ) -> io::Result<()> {
+    let config = state.config();
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if parts.len() != 4 {
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
     }
-    let catalog = match Catalog::load(&state.config.catalog_path) {
+    let catalog = match Catalog::load(&config.catalog_path) {
         Ok(catalog) => catalog,
         Err(error) => {
             record_software(state, stream, request, path, "SOFTWARE-ERROR", 500, 0);
@@ -661,7 +1333,7 @@ fn serve_software(
         record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
     }
-    let file_path = version_path(&state.config.software_dir, app, version);
+    let file_path = version_path(&config.software_dir, app, version);
     if !file_path.exists() {
         record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(
@@ -726,6 +1398,7 @@ fn record_software(
 }
 
 fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> io::Result<()> {
+    let config = state.config();
     let client = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -752,15 +1425,15 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
             request,
             &host,
             &path,
-            is_allowed(&state.config.microsoft_hosts, &host),
+            is_allowed(&config.microsoft_hosts, &host),
             "REJECTED",
             405,
             sent,
         );
         return Ok(());
     }
-    let candidate = is_allowed(&state.config.microsoft_hosts, &host);
-    if !candidate && state.config.unknown_host_policy == UnknownHostPolicy::Reject {
+    let candidate = is_allowed(&config.microsoft_hosts, &host);
+    if !candidate && config.unknown_host_policy == UnknownHostPolicy::Reject {
         let sent = send_text(stream, 403, "Forbidden", "host is not allowlisted\n", &[])?;
         log(
             state, &client, request, &host, &path, false, "REJECTED", 403, sent,
@@ -809,6 +1482,7 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         &host,
         &path,
         caching_active.then_some(&key),
+        0,
     ) {
         Ok((status, sent, cached)) => {
             log(
@@ -901,17 +1575,17 @@ fn parse_proxy_target(request: &Request) -> Result<(String, String), String> {
 }
 
 fn fetch_upstream(
-    client: &mut TcpStream,
+    client: &mut dyn Write,
     state: &AppState,
     request: &Request,
     host: &str,
     path: &str,
     cache_key: Option<&CacheKey>,
+    max_bytes_per_second: u64,
 ) -> io::Result<(u16, u64, bool)> {
-    let timeout = Duration::from_secs(state.config.upstream_timeout_seconds);
-    let addresses: Vec<_> = (host, state.config.upstream_port)
-        .to_socket_addrs()?
-        .collect();
+    let config = state.config();
+    let timeout = Duration::from_secs(config.upstream_timeout_seconds);
+    let addresses: Vec<_> = (host, config.upstream_port).to_socket_addrs()?.collect();
     if addresses.is_empty() {
         return Err(invalid("upstream host did not resolve"));
     }
@@ -967,7 +1641,7 @@ fn fetch_upstream(
         && status == 200
         && content_length.is_some()
         && !encoded
-        && content_length.unwrap_or(0) <= state.config.quotas.microsoft_bytes;
+        && content_length.unwrap_or(0) <= config.quotas.microsoft_bytes;
     let mut temp_file = None;
     let mut temp_path = None;
     if can_store {
@@ -1008,11 +1682,27 @@ fn fetch_upstream(
     let copy_result = if request.method == "HEAD" {
         Ok(0)
     } else if chunked {
-        copy_chunked(&mut reader, client, temp_file.as_mut())
+        copy_chunked(
+            &mut reader,
+            client,
+            temp_file.as_mut(),
+            max_bytes_per_second,
+        )
     } else if let Some(length) = content_length {
-        copy_exact(&mut reader, client, temp_file.as_mut(), length)
+        copy_exact(
+            &mut reader,
+            client,
+            temp_file.as_mut(),
+            length,
+            max_bytes_per_second,
+        )
     } else {
-        copy_to_eof(&mut reader, client, temp_file.as_mut())
+        copy_to_eof(
+            &mut reader,
+            client,
+            temp_file.as_mut(),
+            max_bytes_per_second,
+        )
     };
     let sent = match copy_result {
         Ok(sent) => sent,
@@ -1050,9 +1740,7 @@ fn fetch_upstream(
                     verified_at: None,
                 },
             )?;
-            let _ = state
-                .store
-                .prune_to_quota(state.config.quotas.microsoft_bytes);
+            let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
             stored = true;
         } else {
             let _ = fs::remove_file(temp_path);
@@ -1094,10 +1782,12 @@ fn read_response_head(
 
 fn copy_exact(
     reader: &mut impl Read,
-    client: &mut TcpStream,
+    client: &mut dyn Write,
     mut temp: Option<&mut File>,
     mut remaining: u64,
+    max_bytes_per_second: u64,
 ) -> io::Result<u64> {
+    let started = std::time::Instant::now();
     let mut sent = 0;
     let mut buffer = [0_u8; 64 * 1024];
     while remaining > 0 {
@@ -1115,15 +1805,23 @@ fn copy_exact(
         }
         sent += read as u64;
         remaining -= read as u64;
+        if max_bytes_per_second > 0 {
+            let expected = Duration::from_secs_f64(sent as f64 / max_bytes_per_second as f64);
+            if let Some(wait) = expected.checked_sub(started.elapsed()) {
+                thread::sleep(wait);
+            }
+        }
     }
     Ok(sent)
 }
 
 fn copy_to_eof(
     reader: &mut impl Read,
-    client: &mut TcpStream,
+    client: &mut dyn Write,
     mut temp: Option<&mut File>,
+    max_bytes_per_second: u64,
 ) -> io::Result<u64> {
+    let started = std::time::Instant::now();
     let mut sent = 0;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -1136,14 +1834,21 @@ fn copy_to_eof(
             file.write_all(&buffer[..read])?;
         }
         sent += read as u64;
+        if max_bytes_per_second > 0 {
+            let expected = Duration::from_secs_f64(sent as f64 / max_bytes_per_second as f64);
+            if let Some(wait) = expected.checked_sub(started.elapsed()) {
+                thread::sleep(wait);
+            }
+        }
     }
     Ok(sent)
 }
 
 fn copy_chunked(
     reader: &mut BufReader<TcpStream>,
-    client: &mut TcpStream,
+    client: &mut dyn Write,
     mut temp: Option<&mut File>,
+    max_bytes_per_second: u64,
 ) -> io::Result<u64> {
     let mut sent = 0;
     loop {
@@ -1161,7 +1866,13 @@ fn copy_chunked(
             }
             break;
         }
-        sent += copy_exact(reader, client, temp.as_deref_mut(), size)?;
+        sent += copy_exact(
+            reader,
+            client,
+            temp.as_deref_mut(),
+            size,
+            max_bytes_per_second,
+        )?;
         let mut crlf = [0_u8; 2];
         reader.read_exact(&mut crlf)?;
     }
@@ -1235,7 +1946,7 @@ fn serve_open_file(
     }
     use std::io::Seek;
     file.seek(io::SeekFrom::Start(start))?;
-    copy_exact(&mut file, stream, None, length)
+    copy_exact(&mut file, stream, None, length, 0)
 }
 
 fn send_text(

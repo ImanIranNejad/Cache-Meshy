@@ -407,6 +407,43 @@ impl Store {
         Ok(self.list()?.iter().map(|m| m.length).sum())
     }
 
+    /// Remove stale partial downloads and old quarantined objects.
+    /// Returns (tmp_removed, quarantine_removed).
+    pub fn cleanup_old(
+        &self,
+        tmp_max_age_seconds: u64,
+        quarantine_max_age_seconds: u64,
+    ) -> io::Result<(u64, u64)> {
+        fn sweep(dir: &Path, max_age: u64) -> io::Result<u64> {
+            if max_age == 0 || !dir.exists() {
+                return Ok(0);
+            }
+            let cutoff = now().saturating_sub(max_age);
+            let mut removed = 0;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let modified = entry
+                    .metadata()?
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(now());
+                if modified <= cutoff && fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        }
+        Ok((
+            sweep(&self.root.join("tmp"), tmp_max_age_seconds)?,
+            sweep(&self.root.join("quarantine"), quarantine_max_age_seconds)?,
+        ))
+    }
+
     pub fn prune_to_quota(&self, quota: u64) -> io::Result<u64> {
         Ok(self.prune_to_quota_outcome(quota)?.bytes)
     }

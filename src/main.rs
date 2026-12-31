@@ -26,7 +26,7 @@ fn run() -> Result<(), String> {
     match command {
         "serve" => {
             let config = Config::load(&config_path)?;
-            server::serve(config).map_err(|e| e.to_string())
+            server::serve_with_config_path(config, Some(config_path)).map_err(|e| e.to_string())
         }
         "check-config" => {
             let config = Config::load(&config_path)?;

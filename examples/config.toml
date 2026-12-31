@@ -15,6 +15,10 @@ software_dir = "/var/lib/cache-meshy/software"
 catalog_path = "/etc/cache-meshy/software.toml"
 observation_log = "/var/log/cache-meshy/observations.jsonl"
 metrics_path = "/var/lib/cache-meshy/metrics.json"
+# false = first panel visit opens the setup wizard. The installer writes
+# false only for a brand-new config; older configs without this line are
+# treated as already set up.
+setup_completed = false
 # Optional. When set, the panel/API/software downloads require this token.
 # Keep the management listener on a trusted LAN even when a token is set.
 # management_token = "change-me"
@@ -42,3 +46,20 @@ total_bytes = 279172874240
 max_concurrent = 2
 # 0 means no application-level limit. Router QoS remains authoritative.
 max_bytes_per_second = 0
+
+[nightly]
+# Nightly maintenance at local time: prefetch the explicit URLs below,
+# revalidate recent objects, verify SHA-256, prune LRU to quota and
+# clean stale tmp/quarantine files. It cannot discover a PC's future
+# KB/driver payload URLs; the first PC fills those, others then hit.
+enabled = true
+time = "03:00"
+# Only allowlisted Microsoft HTTP URLs, e.g.
+# prefetch_urls = ["http://dl.delivery.mp.microsoft.com/example.cab"]
+prefetch_urls = []
+refresh_recent = true
+refresh_limit = 20
+verify_all = true
+prune_to_quota = true
+cleanup_tmp_after_hours = 24
+cleanup_quarantine_after_days = 30

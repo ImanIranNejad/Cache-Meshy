@@ -21,7 +21,8 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:start;
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}.ltr{direction:ltr;unicode-bidi:isolate;display:inline-block}.pathcell{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left}.hostcell{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--accent) 15%,transparent);color:var(--accent);font-weight:700;font-size:11.5px;white-space:nowrap}.pill.bad{background:color-mix(in srgb,var(--bad) 15%,transparent);color:var(--bad)}.pill.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}.pill.good{background:color-mix(in srgb,var(--good) 15%,transparent);color:var(--good)}.pill.muted{background:color-mix(in srgb,var(--muted) 16%,transparent);color:var(--muted)}
 .empty{color:var(--muted);padding:16px}.toast{min-height:20px;color:var(--muted);font-size:13px;margin-top:9px}.toast.error{color:var(--bad)}footer{color:var(--muted);font-size:12.5px;padding:16px 2px;line-height:1.7}
-@media(max-width:1020px){.grid{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}@media(max-width:640px){.wrap{padding:12px}header{align-items:flex-start;flex-direction:column}.grid{grid-template-columns:1fr 1fr}.value{font-size:21px}.hide-mobile{display:none}.toolbar input[type=search]{width:160px}th,td{padding:6px 5px}}
+.formgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:11px}.field{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--muted)}.field input,.field select,.field textarea{width:100%}textarea{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:10px;padding:8px 10px;font:inherit;font-size:13px;min-height:64px;direction:ltr;text-align:left}.field.wide{grid-column:span 3}.overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;place-items:center;z-index:20;padding:16px}.overlay.open{display:grid}.modal{background:var(--panel);border:1px solid var(--line);border-radius:18px;max-width:760px;width:100%;max-height:92vh;overflow:auto;padding:20px;box-shadow:var(--shadow)}.modal h2{margin:0 0 6px}
+@media(max-width:1020px){.formgrid{grid-template-columns:1fr 1fr}.field.wide{grid-column:span 2}}@media(max-width:640px){.formgrid{grid-template-columns:1fr}.field.wide{grid-column:span 1}}@media(max-width:1020px){.grid{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}@media(max-width:640px){.wrap{padding:12px}header{align-items:flex-start;flex-direction:column}.grid{grid-template-columns:1fr 1fr}.value{font-size:21px}.hide-mobile{display:none}.toolbar input[type=search]{width:160px}th,td{padding:6px 5px}}
 </style>
 </head>
 <body>
@@ -39,7 +40,9 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:start;
 <section class="status">
   <div class="status-main"><div id="healthDot" class="dot"></div><div><strong id="healthText">…</strong><br><span id="healthMeta"></span></div></div>
   <div class="toolbar">
-    <button id="pauseBtn" type="button" class="primary"></button>
+    <button id="startBtn" type="button" class="primary" data-i18n="startCache"></button>
+    <button id="stopBtn" type="button" data-i18n="stopCache"></button>
+    <button id="restartBtn" type="button" class="danger" data-i18n="restartService"></button>
     <button id="verifyAllBtn" type="button" data-i18n="verifyAll"></button>
     <button id="pruneBtn" type="button" data-i18n="prune"></button>
     <label class="check"><input type="checkbox" id="keepPinned"><span data-i18n="keepPinned"></span></label>
@@ -54,6 +57,25 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:start;
 <section class="two section">
   <div class="card"><h2 data-i18n="storageIntegrity"></h2><div id="storage"></div><div id="integrity"></div></div>
   <div class="card"><h2 data-i18n="hosts"></h2><div id="hosts" class="scrollbox hosts-scroll"></div></div>
+</section>
+
+<section class="card section" id="nightlySection">
+  <div class="section-head"><h2 data-i18n="nightly"></h2>
+    <div class="toolbar"><button id="nightlyRunBtn" type="button" class="primary" data-i18n="runNow"></button></div>
+  </div>
+  <div id="nightlyStatus" class="hint"></div>
+</section>
+
+<section class="card section" id="settingsSection">
+  <div class="section-head"><h2 data-i18n="settings"></h2>
+    <div class="toolbar">
+      <button id="wizardOpenBtn" type="button" data-i18n="openWizard"></button>
+      <button id="settingsApplyBtn" type="button" class="primary" data-i18n="apply"></button>
+      <button id="settingsApplyRestartBtn" type="button" data-i18n="applyRestart"></button>
+    </div>
+  </div>
+  <p class="hint" data-i18n="settingsHint"></p>
+  <div class="formgrid" id="settingsForm"></div>
 </section>
 
 <section class="card section">
@@ -77,10 +99,23 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:start;
 </section>
 <footer id="footer"></footer>
 </div>
+<div class="overlay" id="wizardOverlay" role="dialog" aria-modal="true">
+  <div class="modal">
+    <h2 data-i18n="wizardTitle"></h2>
+    <p class="hint" data-i18n="wizardHint"></p>
+    <div class="formgrid" id="wizardForm"></div>
+    <div class="toolbar" style="margin-top:14px">
+      <button id="wizardApplyBtn" type="button" class="primary" data-i18n="saveApply"></button>
+      <button id="wizardLaterBtn" type="button" data-i18n="later"></button>
+    </div>
+  </div>
+</div>
 <script>
 const I={
 fa:{dir:'rtl',subtitle:'پنل کنترل و مانیتورینگ کش مایکروسافت و مخزن نرم‌افزار',refresh:'به‌روزرسانی',autoRefresh:'تازه‌سازی خودکار',lang:'English',themeDark:'روشن',themeLight:'تیره',online:'سرویس فعال است',offline:'ارتباط با سرویس قطع است',paused:'کش موقتاً متوقف است؛ دانلودها مستقیم از اینترنت می‌آیند',inUse:'در حال استفاده',idle:'فعلاً درخواست فعالی نیست',uptime:'مدت روشن بودن',version:'نسخه',last:'آخرین فعالیت',never:'هنوز فعالیتی ثبت نشده',
-pause:'توقف کش',resume:'ادامه کش',verifyAll:'بررسی سلامت همه',prune:'پاک‌سازی تا سقف',keepPinned:'نگه‌داشتن سنجاق‌شده‌ها',clearCache:'خالی‌کردن کش',resetStats:'صفرکردن آمار',
+startCache:'شروع کش',stopCache:'توقف کش',restartService:'ری‌استارت سرویس',confirmRestart:'سرویس ری‌استارت شود؟ چند ثانیه پنل قطع می‌شود و با systemd خودش برمی‌گردد.',nightly:'نگهداری شبانه',runNow:'اجرای همین حالا',nightlyOff:'غیرفعال',nextRun:'اجرای بعدی',lastRun:'آخرین اجرا',result:'نتیجه',running:'در حال اجرا…',
+settings:'تنظیمات',settingsHint:'حجم‌ها به GiB هستند. وقتی کش پر شود، کم‌استفاده‌ترین فایل‌های بدون سنجاق خودکار حذف می‌شوند (LRU). اعمال، تنظیمات را ذخیره و همان لحظه فعال می‌کند.',apply:'اعمال تنظیمات',applyRestart:'اعمال + ری‌استارت',openWizard:'ویزارد راه‌اندازی',wizardTitle:'راه‌اندازی Cache-Meshy',wizardHint:'حداکثر حجم کش و نگهداری شبانه را انتخاب کن. بعداً هر وقت خواستی از بخش تنظیمات قابل تغییر است.',saveApply:'ذخیره و اعمال',later:'بعداً',
+totalGb:'حداکثر کل کش (GiB)',microsoftGb:'سقف کش مایکروسافت (GiB)',softwareGb:'سقف مخزن نرم‌افزار (GiB)',unknownPolicy:'میزبان ناشناخته',passthroughPolicy:'عبور مستقیم (پیشنهادی)',rejectPolicy:'رد کردن',tokenNew:'توکن مدیریت جدید (خالی = بدون تغییر)',tokenSet:'توکن تنظیم شده است',clearToken:'حذف توکن',nightlyEnabled:'نگهداری شبانه فعال',nightlyTime:'ساعت اجرا (محلی)',prefetchUrls:'آدرس‌های پیش‌دانلود شبانه، هر خط یکی (فقط HTTP مایکروسافت)',refreshRecent:'بازبینی فایل‌های اخیر',verifyNightly:'بررسی سلامت شبانه',pruneNightly:'هرس LRU شبانه',maxConcurrent:'دانلود پس‌زمینه هم‌زمان',rateMbps:'سقف سرعت پس‌زمینه (MiB/s، صفر = نامحدود)',timeoutSec:'مهلت اتصال بالادست (ثانیه)',settingsSaved:'تنظیمات ذخیره و اعمال شد.',restarting:'در حال ری‌استارت… چند ثانیه صبر کن و پنل را تازه کن.',pause:'توقف کش',resume:'ادامه کش',verifyAll:'بررسی سلامت همه',prune:'پاک‌سازی تا سقف',keepPinned:'نگه‌داشتن سنجاق‌شده‌ها',clearCache:'خالی‌کردن کش',resetStats:'صفرکردن آمار',
 active:'درخواست فعال',hitRate:'نرخ برخورد کش',servedCache:'سرو شده از کش',upstream:'گرفته‌شده از اینترنت',total:'کل درخواست‌ها',candidates:'درخواست قابل کش',stored:'ذخیره‌شده در کش',software:'دانلود نرم‌افزار',localServed:'کل سرو محلی',saved:'صرفه‌جویی تخمینی اینترنت',passthrough:'عبور مستقیم',rejected:'ردشده',errors:'خطا',objects:'فایل',hits:'HIT',misses:'MISS',
 storageIntegrity:'فضا، سلامت و مسیرها',microsoftCache:'کش مایکروسافت',softwareRepo:'مخزن نرم‌افزار',apps:'برنامه',versions:'نسخه',quota:'از سقف',hashed:'دارای SHA-256',legacy:'قدیمی بدون هش',pinned:'سنجاق‌شده',corruptRemoved:'خراب حذف‌شده',verifiedTotal:'بررسی موفق',cachePath:'مسیر کش',objectsPath:'فایل‌های کش',softwarePath:'مخزن نرم‌افزار',metricsPath:'آمار',logPath:'لاگ رویدادها',
 hosts:'میزبان‌های پرترافیک',host:'میزبان',inventory:'فایل‌های داخل کش',searchInventory:'جستجو در میزبان یا مسیر…',size:'حجم',age:'سن',hash:'هش / سلامت',actions:'عملیات',verify:'بررسی',pin:'سنجاق',unpin:'برداشتن سنجاق',del:'حذف',hashRecorded:'هش ثبت شده',legacyUnverified:'قدیمی؛ در اولین استفاده هش می‌شود',lengthMismatch:'حجم ناهماهنگ',missingData:'فایل داده گم شده',
@@ -88,7 +123,9 @@ activity:'لاگ فعالیت',searchActivity:'جستجو در لاگ…',time:'
 confirmClear:'همه فایل‌های کش مایکروسافت حذف شوند؟ دانلود بعدی دوباره از اینترنت می‌آید.',confirmReset:'همه شمارنده‌ها و لاگ فعالیت صفر شوند؟ فایل‌های کش حذف نمی‌شوند.',confirmDelete:'این فایل از کش حذف شود؟',confirmVerifyAll:'سلامت همه فایل‌های کش با SHA-256 بررسی شود؟ برای کش بزرگ ممکن است کمی طول بکشد.',
 done:'انجام شد.',failed:'ناموفق بود',removed:'حذف شد',checked:'بررسی شد',updated:'آخرین به‌روزرسانی پنل',auto:'هر ۵ ثانیه تازه می‌شود؛ اسکرول و فیلترها حفظ می‌شوند. شمارنده‌ها بعد از restart هم می‌مانند.',token:'توکن مدیریت Cache-Meshy را وارد کن:',denied:'دسترسی رد شد؛ توکن درست نیست.'},
 en:{dir:'ltr',subtitle:'Microsoft cache and software repository control panel',refresh:'Refresh',autoRefresh:'Auto-refresh',lang:'فارسی',themeDark:'Light',themeLight:'Dark',online:'Service is online',offline:'Cannot reach the service',paused:'Caching paused; downloads go straight to the internet',inUse:'In use now',idle:'No active request right now',uptime:'Uptime',version:'Version',last:'Last activity',never:'No activity recorded yet',
-pause:'Pause cache',resume:'Resume cache',verifyAll:'Verify all',prune:'Prune to quota',keepPinned:'Keep pinned',clearCache:'Clear cache',resetStats:'Reset stats',
+startCache:'Start cache',stopCache:'Stop cache',restartService:'Restart service',confirmRestart:'Restart the service? The panel will drop for a few seconds and systemd will bring it back.',nightly:'Nightly maintenance',runNow:'Run now',nightlyOff:'Disabled',nextRun:'Next run',lastRun:'Last run',result:'Result',running:'Running…',
+settings:'Settings',settingsHint:'Sizes are GiB. When the cache fills, least-recently-used unpinned files are evicted automatically (LRU). Apply saves and activates immediately.',apply:'Apply settings',applyRestart:'Apply + restart',openWizard:'Setup wizard',wizardTitle:'Set up Cache-Meshy',wizardHint:'Choose the maximum cache size and nightly maintenance. You can change everything later in Settings.',saveApply:'Save & apply',later:'Later',
+totalGb:'Maximum total cache (GiB)',microsoftGb:'Microsoft cache limit (GiB)',softwareGb:'Software repository limit (GiB)',unknownPolicy:'Unknown hosts',passthroughPolicy:'Pass through (recommended)',rejectPolicy:'Reject',tokenNew:'New management token (empty = keep)',tokenSet:'A token is set',clearToken:'Clear token',nightlyEnabled:'Nightly maintenance enabled',nightlyTime:'Run time (local)',prefetchUrls:'Nightly prefetch URLs, one per line (Microsoft HTTP only)',refreshRecent:'Revalidate recent files',verifyNightly:'Nightly integrity verify',pruneNightly:'Nightly LRU prune',maxConcurrent:'Background downloads at once',rateMbps:'Background speed limit (MiB/s, 0 = unlimited)',timeoutSec:'Upstream timeout (seconds)',settingsSaved:'Settings saved and applied.',restarting:'Restarting… wait a few seconds and refresh the panel.',pause:'Pause cache',resume:'Resume cache',verifyAll:'Verify all',prune:'Prune to quota',keepPinned:'Keep pinned',clearCache:'Clear cache',resetStats:'Reset stats',
 active:'Active requests',hitRate:'Cache hit rate',servedCache:'Served from cache',upstream:'Fetched from internet',total:'Total requests',candidates:'Cache candidates',stored:'Stored in cache',software:'Software downloads',localServed:'Total served locally',saved:'Estimated internet saved',passthrough:'Pass-through',rejected:'Rejected',errors:'Errors',objects:'objects',hits:'HIT',misses:'MISS',
 storageIntegrity:'Storage, integrity and paths',microsoftCache:'Microsoft cache',softwareRepo:'Software repository',apps:'apps',versions:'versions',quota:'of quota',hashed:'With SHA-256',legacy:'Legacy without hash',pinned:'Pinned',corruptRemoved:'Corrupt removed',verifiedTotal:'Verified OK',cachePath:'Cache path',objectsPath:'Cache objects',softwarePath:'Software repository',metricsPath:'Metrics',logPath:'Event log',
 hosts:'Top hosts',host:'Host',inventory:'Cached files',searchInventory:'Search host or path…',size:'Size',age:'Age',hash:'Hash / integrity',actions:'Actions',verify:'Verify',pin:'Pin',unpin:'Unpin',del:'Delete',hashRecorded:'Hash recorded',legacyUnverified:'Legacy; hashed on first use',lengthMismatch:'Length mismatch',missingData:'Data file missing',
@@ -98,7 +135,7 @@ done:'Done.',failed:'Failed',removed:'removed',checked:'checked',updated:'Panel 
 };
 let lang=localStorage.getItem('cache-meshy-lang')||'fa';
 let theme=localStorage.getItem('cache-meshy-theme')||'dark';
-let lastData=null,lastInventory=null,busy=false;
+let lastData=null,lastInventory=null,lastSettings=null,busy=false,settingsDirty=false,wizardDismissed=false;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const t=()=>I[lang];
@@ -118,7 +155,7 @@ function render(d){lastData=d;const active=(d.active_proxy_requests||0)+(d.activ
 $('healthDot').className='dot'+(d.cache_paused?' warn':'');
 $('healthText').textContent=d.cache_paused?t().paused:`${t().online} · ${active?t().inUse:t().idle}`;
 $('healthMeta').textContent=`${t().version} ${d.version} · ${t().uptime}: ${duration(d.uptime_seconds)} · ${t().last}: ${when(d.last_activity_at)}`;
-$('pauseBtn').textContent=d.cache_paused?t().resume:t().pause;
+$('startBtn').disabled=!d.cache_paused;$('stopBtn').disabled=!!d.cache_paused;renderNightly(d.nightly);if(d.setup_completed===false&&!wizardDismissed)$('wizardOverlay').classList.add('open');
 $('cards').innerHTML=[
 card(t().active,ltr(num(active)),`${ltr(num(d.active_proxy_requests)+' proxy')} · ${ltr(num(d.active_management_requests)+' management')}`,active?'accent':''),
 card(t().hitRate,pctHtml(d.hit_rate_percent),`${t().hits}: ${num(d.cache_hits)} · ${t().misses}: ${num(d.cache_misses)}`,'good'),
@@ -178,12 +215,20 @@ if(r.status===401){token=prompt(t().token)||'';if(token){sessionStorage.setItem(
 const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{}
 if(!r.ok)throw new Error(r.status===401?t().denied:(data&&data.error)||text||r.status);
 return data}
-async function load(){try{const [metrics,inventory]=await Promise.all([api('/api/metrics'),api('/api/cache')]);render(metrics);lastInventory=inventory;renderInventory()}catch(e){$('healthDot').className='dot bad';$('healthText').textContent=t().offline;$('healthMeta').textContent=String(e.message||e)}}
+async function load(){try{const [metrics,inventory,settings]=await Promise.all([api('/api/metrics'),api('/api/cache'),api('/api/settings')]);render(metrics);lastInventory=inventory;renderInventory();lastSettings=settings;if(!settingsDirty)populateForms(settings)}catch(e){$('healthDot').className='dot bad';$('healthText').textContent=t().offline;$('healthMeta').textContent=String(e.message||e)}}
 async function action(fn,success){if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);
 try{const result=await fn();toast(typeof success==='function'?success(result):(success||t().done));await load()}catch(e){toast(`${t().failed}: ${e.message||e}`,true)}
 finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
 const post=(path,body)=>api(path,{method:'POST',body:JSON.stringify(body||{})});
-$('pauseBtn').onclick=()=>action(()=>post(lastData&&lastData.cache_paused?'/api/cache/resume':'/api/cache/pause'));
+$('startBtn').onclick=()=>action(()=>post('/api/service/start'));
+$('stopBtn').onclick=()=>action(()=>post('/api/service/stop'));
+$('restartBtn').onclick=()=>{if(confirm(t().confirmRestart))action(async()=>{const r=await post('/api/service/restart',{confirm:true});toast(t().restarting);return r},()=>t().restarting)};
+$('nightlyRunBtn').onclick=()=>action(()=>post('/api/nightly/run'),r=>r.started?t().running:t().done);
+$('wizardOpenBtn').onclick=()=>{$('wizardOverlay').classList.add('open')};
+$('wizardLaterBtn').onclick=()=>{wizardDismissed=true;$('wizardOverlay').classList.remove('open')};
+$('settingsApplyBtn').onclick=()=>applySettings('set',lastSettings?lastSettings.setup_completed:true,false);
+$('settingsApplyRestartBtn').onclick=()=>{if(confirm(t().confirmRestart))applySettings('set',lastSettings?lastSettings.setup_completed:true,true)};
+$('wizardApplyBtn').onclick=()=>applySettings('wiz',true,false);
 $('verifyAllBtn').onclick=()=>{if(confirm(t().confirmVerifyAll))action(()=>post('/api/cache/verify-all'),r=>`${t().checked}: ${num(r.checked)} · OK ${num(r.verified+r.legacy_backfilled)} · ${t().corruptRemoved}: ${num(r.corrupt_removed)}`)};
 $('pruneBtn').onclick=()=>action(()=>post('/api/cache/prune'),r=>`${t().removed}: ${num(r.removed_objects)}`);
 $('clearBtn').onclick=()=>{if(confirm(t().confirmClear))action(()=>post('/api/cache/clear',{confirm:true,keep_pinned:$('keepPinned').checked}),r=>`${t().removed}: ${num(r.removed_objects)}`)};
@@ -195,10 +240,61 @@ if(btn.dataset.action==='delete'&&confirm(t().confirmDelete))action(()=>api(`/ap
 $('inventorySearch').addEventListener('input',renderInventory);
 $('activitySearch').addEventListener('input',()=>preserveScroll(['activity'],renderActivity));
 $('activityFilter').addEventListener('change',()=>preserveScroll(['activity'],renderActivity));
-$('langBtn').onclick=()=>{lang=lang==='fa'?'en':'fa';applyChrome();if(lastData)render(lastData);renderInventory()};
+$('langBtn').onclick=()=>{lang=lang==='fa'?'en':'fa';applyChrome();buildForms();if(lastData)render(lastData);renderInventory()};
 $('themeBtn').onclick=()=>{theme=theme==='dark'?'light':'dark';applyChrome()};
 $('refreshBtn').onclick=load;
-applyChrome();load();
+
+const GIB=1024*1024*1024;
+function field(prefix,id,label,inner,wide=false){return `<label class="field${wide?' wide':''}"><span>${esc(label)}</span>${inner.replaceAll('{id}',prefix+'-'+id)}</label>`}
+function formHtml(prefix){const x=t();return [
+field(prefix,'total',x.totalGb,'<input id="{id}" type="number" min="1" step="1">'),
+field(prefix,'microsoft',x.microsoftGb,'<input id="{id}" type="number" min="1" step="1">'),
+field(prefix,'software',x.softwareGb,'<input id="{id}" type="number" min="1" step="1">'),
+field(prefix,'policy',x.unknownPolicy,`<select id="{id}"><option value="passthrough">${esc(x.passthroughPolicy)}</option><option value="reject">${esc(x.rejectPolicy)}</option></select>`),
+field(prefix,'token',x.tokenNew,'<input id="{id}" type="password" autocomplete="new-password">'),
+field(prefix,'clearToken',x.clearToken,'<input id="{id}" type="checkbox">'),
+field(prefix,'nightlyEnabled',x.nightlyEnabled,'<input id="{id}" type="checkbox">'),
+field(prefix,'nightlyTime',x.nightlyTime,'<input id="{id}" type="time">'),
+field(prefix,'refreshRecent',x.refreshRecent,'<input id="{id}" type="checkbox">'),
+field(prefix,'verifyNightly',x.verifyNightly,'<input id="{id}" type="checkbox">'),
+field(prefix,'pruneNightly',x.pruneNightly,'<input id="{id}" type="checkbox">'),
+field(prefix,'maxConcurrent',x.maxConcurrent,'<input id="{id}" type="number" min="1" max="8" step="1">'),
+field(prefix,'rate',x.rateMbps,'<input id="{id}" type="number" min="0" step="0.1">'),
+field(prefix,'timeout',x.timeoutSec,'<input id="{id}" type="number" min="1" max="600" step="1">'),
+field(prefix,'prefetch',x.prefetchUrls,'<textarea id="{id}" placeholder="http://dl.delivery.mp.microsoft.com/…"></textarea>',true),
+].join('')}
+function buildForms(){$('settingsForm').innerHTML=formHtml('set');$('wizardForm').innerHTML=formHtml('wiz');
+document.querySelectorAll('#settingsForm input,#settingsForm select,#settingsForm textarea,#wizardForm input,#wizardForm select,#wizardForm textarea').forEach(e=>e.addEventListener('input',()=>settingsDirty=true));
+if(lastSettings)populateForms(lastSettings)}
+function populateForms(s){for(const prefix of ['set','wiz']){const g=id=>$(prefix+'-'+id);if(!g('total'))continue;
+g('total').value=Math.round(s.quotas.total_bytes/GIB);g('microsoft').value=Math.round(s.quotas.microsoft_bytes/GIB);g('software').value=Math.round(s.quotas.software_bytes/GIB);
+g('policy').value=s.unknown_host_policy;g('token').value='';g('token').placeholder=s.management_token_set?t().tokenSet:'';g('clearToken').checked=false;
+g('nightlyEnabled').checked=!!s.nightly.enabled;g('nightlyTime').value=s.nightly.time||'03:00';
+g('refreshRecent').checked=!!s.nightly.refresh_recent;g('verifyNightly').checked=!!s.nightly.verify_all;g('pruneNightly').checked=!!s.nightly.prune_to_quota;
+g('maxConcurrent').value=s.background_downloads.max_concurrent;g('rate').value=(s.background_downloads.max_bytes_per_second/(1024*1024)).toFixed(1);
+g('timeout').value=s.upstream_timeout_seconds;g('prefetch').value=(s.nightly.prefetch_urls||[]).join('\n')}}
+function collectSettings(prefix,setupCompleted,restart){const g=id=>$(prefix+'-'+id);
+const body={setup_completed:setupCompleted,restart:!!restart,
+quotas:{total_bytes:Math.round(Number(g('total').value)*GIB),microsoft_bytes:Math.round(Number(g('microsoft').value)*GIB),software_bytes:Math.round(Number(g('software').value)*GIB)},
+unknown_host_policy:g('policy').value,upstream_timeout_seconds:Number(g('timeout').value),
+background_downloads:{max_concurrent:Number(g('maxConcurrent').value),max_bytes_per_second:Math.round(Number(g('rate').value)*1024*1024)},
+nightly:{enabled:g('nightlyEnabled').checked,time:g('nightlyTime').value,refresh_recent:g('refreshRecent').checked,verify_all:g('verifyNightly').checked,prune_to_quota:g('pruneNightly').checked,
+prefetch_urls:g('prefetch').value.split('\n').map(v=>v.trim()).filter(Boolean)}};
+if(g('clearToken').checked)body.clear_management_token=true;
+else if(g('token').value.trim())body.management_token=g('token').value.trim();
+return body}
+function applySettings(prefix,setupCompleted,restart){const body=collectSettings(prefix,setupCompleted,restart);
+action(async()=>{const r=await post('/api/settings',body);
+if(body.clear_management_token)sessionStorage.removeItem('cache-meshy-token');
+else if(body.management_token)sessionStorage.setItem('cache-meshy-token',body.management_token);
+settingsDirty=false;wizardDismissed=true;$('wizardOverlay').classList.remove('open');
+if(restart)toast(t().restarting);return r},()=>restart?t().restarting:t().settingsSaved)}
+function renderNightly(n){if(!n)return;const x=t();
+$('nightlyStatus').innerHTML=n.enabled||n.last_finished_at?
+`${esc(x.nextRun)}: <span class="ltr">${esc(n.next_run||'—')}</span> · ${esc(x.lastRun)}: ${esc(n.last_finished_at?when(n.last_finished_at):x.never)} · ${esc(x.result)}: ${esc(n.running?x.running:(n.last_result||'—'))}<br>prefetch ${num(n.prefetch_stored)}/${num(n.prefetch_checked)} · refresh ${num(n.refresh_checked)} · stale ${num(n.refresh_stale_removed)} · verified ${num(n.verified)} · corrupt ${num(n.corrupt_removed)} · pruned ${num(n.pruned_objects)} · errors ${num(n.errors)}`
+:esc(x.nightlyOff)}
+
+applyChrome();buildForms();load();
 setInterval(()=>{if($('autoRefresh').checked&&!document.hidden&&!busy)load()},5000);
 </script>
 </body>

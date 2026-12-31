@@ -350,3 +350,124 @@ fn corrupt_object_is_never_served_and_control_api_works() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn settings_wizard_service_and_nightly_controls_work() {
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-settings-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\npref",
+                )
+                .unwrap();
+        }
+    });
+
+    let config_path = root.join("config.toml");
+    let mut config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        microsoft_hosts: vec!["127.0.0.1".to_owned()],
+        unknown_host_policy: UnknownHostPolicy::Reject,
+        upstream_port,
+        setup_completed: false,
+        ..Config::default()
+    };
+    config.nightly.prefetch_urls = vec!["http://127.0.0.1/prefetch.cab".to_owned()];
+    config.save_atomic(&config_path).unwrap();
+    let state = Arc::new(AppState::with_options(
+        config,
+        Some(config_path.clone()),
+        false,
+    ));
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = management.local_addr().unwrap();
+    thread::spawn(move || accept_loop(management, state, ListenerKind::Management));
+
+    let settings = request(
+        address,
+        "GET /api/settings HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(settings.contains("\"setup_completed\":false"), "{settings}");
+    assert!(
+        settings.contains("\"management_token_set\":false"),
+        "{settings}"
+    );
+
+    let body = r#"{"setup_completed":true,"quotas":{"total_bytes":322122547200,"microsoft_bytes":214748364800,"software_bytes":64424509440},"nightly":{"enabled":true,"time":"04:15","prefetch_urls":["http://127.0.0.1/prefetch.cab"]}}"#;
+    let applied = request(
+        address,
+        &format!(
+            "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    );
+    assert!(applied.contains("\"persisted\":true"), "{applied}");
+    assert!(applied.contains("\"applied\":true"), "{applied}");
+    let loaded = Config::load(&config_path).unwrap();
+    assert!(loaded.setup_completed);
+    assert_eq!(loaded.quotas.total_bytes, 322_122_547_200);
+    assert_eq!(loaded.nightly.time, "04:15");
+
+    // Stop persists across a fresh AppState (restart), Start clears it.
+    let stopped = request(
+        address,
+        "POST /api/service/stop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(stopped.contains("\"cache_stopped\":true"), "{stopped}");
+    let restarted_state = AppState::new(Config::load(&config_path).unwrap());
+    assert!(restarted_state.cache_paused());
+    let started = request(
+        address,
+        "POST /api/service/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(started.contains("\"cache_stopped\":false"), "{started}");
+
+    // Restart is recorded but does not exit the test process.
+    let restart = request(
+        address,
+        "POST /api/service/restart HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{\"confirm\":true}",
+    );
+    assert!(restart.contains("\"restart_requested\":true"), "{restart}");
+    assert!(restart.contains("\"process_will_exit\":false"), "{restart}");
+
+    let run = request(
+        address,
+        "POST /api/nightly/run HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(run.contains("\"started\":true"), "{run}");
+    let mut nightly = String::new();
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(100));
+        nightly = request(
+            address,
+            "GET /api/nightly HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        if nightly.contains("\"last_result\":\"ok\"") {
+            break;
+        }
+    }
+    assert!(nightly.contains("\"prefetch_stored\":1"), "{nightly}");
+    assert!(nightly.contains("\"last_result\":\"ok\""), "{nightly}");
+    let inventory = request(
+        address,
+        "GET /api/cache HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(inventory.contains("prefetch.cab"), "{inventory}");
+
+    let _ = fs::remove_dir_all(root);
+}

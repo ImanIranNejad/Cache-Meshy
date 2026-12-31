@@ -136,8 +136,14 @@ ensure_dirs() {
     "$DATA_DIR/cache" "$DATA_DIR/software" "$LOG_DIR" "$(dirname "$UNIT_PATH")"
   if [[ -z "$PREFIX" && "$DRY_RUN" == 0 ]]; then
     chown -R cache-meshy:cache-meshy "$DATA_DIR" "$LOG_DIR"
-    chown root:cache-meshy "$CONFIG_DIR"
-    chmod 0750 "$CONFIG_DIR"
+    # The panel writes settings back to config.toml, so the service user
+    # owns the config directory/file (0600: it may hold a token).
+    chown cache-meshy:cache-meshy "$CONFIG_DIR"
+    chmod 0700 "$CONFIG_DIR"
+    if [[ -e "$CONFIG_PATH" ]]; then
+      chown cache-meshy:cache-meshy "$CONFIG_PATH"
+      chmod 0600 "$CONFIG_PATH"
+    fi
   fi
 }
 
@@ -158,6 +164,8 @@ software_dir = "/var/lib/cache-meshy/software"
 catalog_path = "/etc/cache-meshy/software.toml"
 observation_log = "/var/log/cache-meshy/observations.jsonl"
 metrics_path = "/var/lib/cache-meshy/metrics.json"
+# Brand-new installs open the web setup wizard on first panel visit.
+setup_completed = false
 microsoft_hosts = [
   "*.windowsupdate.com",
   "*.delivery.mp.microsoft.com",
@@ -174,10 +182,21 @@ total_bytes = 279172874240
 [background_downloads]
 max_concurrent = 2
 max_bytes_per_second = 0
+
+[nightly]
+enabled = true
+time = "03:00"
+prefetch_urls = []
+refresh_recent = true
+refresh_limit = 20
+verify_all = true
+prune_to_quota = true
+cleanup_tmp_after_hours = 24
+cleanup_quarantine_after_days = 30
 EOF
-  chmod 0640 "$CONFIG_PATH"
+  chmod 0600 "$CONFIG_PATH"
   if [[ -z "$PREFIX" ]]; then
-    chown root:cache-meshy "$CONFIG_PATH"
+    chown cache-meshy:cache-meshy "$CONFIG_PATH"
   fi
 }
 
@@ -217,7 +236,7 @@ Type=simple
 User=cache-meshy
 Group=cache-meshy
 ExecStart=${PREFIX}/usr/local/bin/cache-meshy serve --config ${PREFIX}/etc/cache-meshy/config.toml
-Restart=on-failure
+Restart=always
 RestartSec=3
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -225,7 +244,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${PREFIX}/var/lib/cache-meshy ${PREFIX}/var/log/cache-meshy
+ReadWritePaths=${PREFIX}/var/lib/cache-meshy ${PREFIX}/var/log/cache-meshy ${PREFIX}/etc/cache-meshy
 
 [Install]
 WantedBy=multi-user.target

@@ -35,3 +35,15 @@ Important fields:
 Do not add general web domains to `microsoft_hosts`. Cache-Meshy is not a
 general web proxy and must not become an open proxy. Keep both listeners off
 the public internet.
+
+- `setup_completed`: `false` opens the first-run web setup wizard. The
+  installer writes `false` only for a brand-new config; a missing flag in an
+  older config means setup is already done.
+- `[nightly]`: `enabled`, local `time` (`HH:MM`), explicit allowlisted
+  Microsoft HTTP `prefetch_urls` (empty by default), `refresh_recent` +
+  `refresh_limit`, `verify_all`, `prune_to_quota`,
+  `cleanup_tmp_after_hours`, `cleanup_quarantine_after_days`. It cannot
+  discover future KB/driver URLs; see the monitoring doc.
+- Settings saved from the panel rewrite this file atomically without
+  comments. The service user owns the file (`0600`) because it may contain
+  `management_token`; the settings API never returns the token value.

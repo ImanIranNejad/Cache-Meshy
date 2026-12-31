@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,46 @@ pub struct BackgroundDownloads {
     pub max_bytes_per_second: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NightlyMaintenance {
+    pub enabled: bool,
+    /// Local wall-clock time, 24-hour HH:MM.
+    pub time: String,
+    /// Explicit allowlisted Microsoft HTTP URLs to prefetch. Empty by
+    /// default: a Linux cache cannot know a PC's future KB/driver URLs.
+    pub prefetch_urls: Vec<String>,
+    pub refresh_recent: bool,
+    pub refresh_limit: usize,
+    pub verify_all: bool,
+    pub prune_to_quota: bool,
+    pub cleanup_tmp_after_hours: u64,
+    pub cleanup_quarantine_after_days: u64,
+}
+
+impl Default for NightlyMaintenance {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            time: "03:00".to_owned(),
+            prefetch_urls: Vec::new(),
+            refresh_recent: true,
+            refresh_limit: 20,
+            verify_all: true,
+            prune_to_quota: true,
+            cleanup_tmp_after_hours: 24,
+            cleanup_quarantine_after_days: 30,
+        }
+    }
+}
+
+fn legacy_setup_completed() -> bool {
+    // Configs written before the wizard existed belong to an installed
+    // system; never force setup on them. The installer explicitly writes
+    // setup_completed = false only for a brand-new config.
+    true
+}
+
 impl Default for BackgroundDownloads {
     fn default() -> Self {
         Self {
@@ -61,6 +102,10 @@ pub struct Config {
     pub upstream_port: u16,
     pub quotas: Quotas,
     pub background_downloads: BackgroundDownloads,
+    #[serde(default = "legacy_setup_completed")]
+    pub setup_completed: bool,
+    #[serde(default)]
+    pub nightly: NightlyMaintenance,
 }
 
 impl Default for Config {
@@ -84,6 +129,8 @@ impl Default for Config {
             upstream_port: 80,
             quotas: Quotas::default(),
             background_downloads: BackgroundDownloads::default(),
+            setup_completed: true,
+            nightly: NightlyMaintenance::default(),
         }
     }
 }
@@ -116,8 +163,23 @@ impl Config {
         {
             return Err("a category quota cannot exceed total_bytes".to_owned());
         }
-        if self.background_downloads.max_concurrent == 0 {
-            return Err("background_downloads.max_concurrent must be greater than zero".to_owned());
+        if self.background_downloads.max_concurrent == 0
+            || self.background_downloads.max_concurrent > 8
+        {
+            return Err("background_downloads.max_concurrent must be between 1 and 8".to_owned());
+        }
+        parse_time_of_day(&self.nightly.time)?;
+        if self.nightly.refresh_limit > 200 {
+            return Err("nightly.refresh_limit must not exceed 200".to_owned());
+        }
+        if self.nightly.prefetch_urls.len() > 100 {
+            return Err("nightly.prefetch_urls must not contain more than 100 URLs".to_owned());
+        }
+        for url in &self.nightly.prefetch_urls {
+            let (host, _) = parse_prefetch_url(url)?;
+            if !crate::allowlist::is_allowed(&self.microsoft_hosts, &host) {
+                return Err(format!("nightly prefetch host is not allowlisted: {host}"));
+            }
         }
         if self
             .management_token
@@ -131,6 +193,72 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Atomically replace the TOML config. Comments are not preserved;
+    /// every field (including paths, listeners and token) is written.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        self.validate()?;
+        let text =
+            toml::to_string_pretty(self).map_err(|e| format!("cannot serialize config: {e}"))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        let temp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        let write = (|| -> std::io::Result<()> {
+            let mut file = File::create(&temp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temp, path)
+        })();
+        if let Err(error) = write {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("cannot write config {}: {error}", path.display()));
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_time_of_day(value: &str) -> Result<(u32, u32), String> {
+    let (hour, minute) = value
+        .split_once(':')
+        .ok_or_else(|| format!("invalid time of day: {value}"))?;
+    if hour.len() != 2 || minute.len() != 2 {
+        return Err(format!("time must use HH:MM format: {value}"));
+    }
+    let hour: u32 = hour
+        .parse()
+        .map_err(|_| format!("invalid time of day: {value}"))?;
+    let minute: u32 = minute
+        .parse()
+        .map_err(|_| format!("invalid time of day: {value}"))?;
+    if hour > 23 || minute > 59 {
+        return Err(format!("invalid time of day: {value}"));
+    }
+    Ok((hour, minute))
+}
+
+/// Parse an explicit nightly prefetch URL. Only plain HTTP is accepted:
+/// HTTPS payloads cannot be transparently cached and must not be fetched
+/// into the Microsoft store under a false sense of coverage.
+pub fn parse_prefetch_url(url: &str) -> Result<(String, String), String> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("prefetch URL must start with http://: {url}"))?;
+    if rest.contains(char::is_whitespace) || rest.contains('#') {
+        return Err(format!("invalid prefetch URL: {url}"));
+    }
+    let (host, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, format!("/{path}")),
+        None => (rest, "/".to_owned()),
+    };
+    if host.is_empty() || host.contains('@') {
+        return Err(format!("invalid prefetch URL host: {url}"));
+    }
+    Ok((crate::allowlist::normalize_host(host), path))
 }
 
 #[cfg(test)]
@@ -140,6 +268,49 @@ mod tests {
     #[test]
     fn default_config_is_valid() {
         Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn legacy_config_without_setup_flag_is_completed() {
+        let config: Config = toml::from_str("proxy_listen = \"0.0.0.0:80\"").unwrap();
+        assert!(config.setup_completed);
+        assert!(config.nightly.enabled);
+        assert!(config.nightly.prefetch_urls.is_empty());
+    }
+
+    #[test]
+    fn settings_round_trip_through_atomic_save() {
+        let root = std::env::temp_dir().join(format!("cache-meshy-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("config.toml");
+        let mut config = Config {
+            setup_completed: false,
+            ..Config::default()
+        };
+        config.quotas.total_bytes = 300 * 1024 * 1024 * 1024;
+        config.nightly.time = "04:30".to_owned();
+        config.nightly.prefetch_urls =
+            vec!["http://dl.delivery.mp.microsoft.com/example.cab".to_owned()];
+        config.save_atomic(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert!(!loaded.setup_completed);
+        assert_eq!(loaded.quotas.total_bytes, config.quotas.total_bytes);
+        assert_eq!(loaded.nightly.time, "04:30");
+        assert_eq!(loaded.nightly.prefetch_urls.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_nightly_time_and_prefetch_urls() {
+        let mut config = Config::default();
+        config.nightly.time = "25:00".to_owned();
+        assert!(config.validate().is_err());
+        config.nightly.time = "03:00".to_owned();
+        config.nightly.prefetch_urls =
+            vec!["https://dl.delivery.mp.microsoft.com/x.cab".to_owned()];
+        assert!(config.validate().is_err());
+        config.nightly.prefetch_urls = vec!["http://example.com/x.cab".to_owned()];
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -124,3 +124,39 @@ clients can send `X-Cache-Meshy-Token: <token>` or
    means `management_token` is set and the entered token is missing/wrong.
 5. Check `journalctl -u cache-meshy -n 100 --no-pager` and
    `sudo cache-meshy check-config`.
+
+## Setup wizard, settings and service buttons
+
+A brand-new install writes `setup_completed = false`, so the first panel
+visit opens the setup wizard: maximum total/Microsoft/software cache size
+(LRU eviction of least-recently-used unpinned files when full), unknown-host
+policy, optional management token, and nightly maintenance. Existing
+configs without the flag are treated as already set up and are never forced
+into the wizard. The wizard can be reopened any time from Settings.
+
+The Settings section edits the same values. **Apply** validates, atomically
+rewrites `/etc/cache-meshy/config.toml` (comments are not preserved) and
+activates quotas, policy, token, background limits and nightly settings
+immediately. **Apply + restart** also restarts the process. Listener, path
+and Microsoft-host changes made by hand in the file need a restart.
+
+**Stop cache** stops serving/storing cache objects; allowlisted downloads
+pass straight through to the internet so updates keep working, and the panel
+stays reachable. **Start cache** resumes. The stopped state survives a
+restart. **Restart service** exits the process after responding; the
+systemd unit uses `Restart=always`, so it comes back in a few seconds.
+Outside systemd, restart simply exits the process.
+
+## Nightly maintenance
+
+At the configured local time (default 03:00) Cache-Meshy prefetches the
+explicit allowlisted Microsoft HTTP URLs in `nightly.prefetch_urls`,
+revalidates recent objects with HEAD (stale ones are removed so the next
+client refetches), verifies SHA-256 for all objects, prunes LRU to quota,
+and cleans stale `tmp/` and old `quarantine/` files. The panel shows
+last/next run and the result, with a **Run now** button.
+
+Honest limit: a Linux cache cannot run the Windows Update client or know
+each PC's future KB/driver payload URLs. Those are still filled by the
+first PC that downloads them; every other PC then gets a HIT. Prefetch is
+only for stable URLs you configure explicitly — the default list is empty.
