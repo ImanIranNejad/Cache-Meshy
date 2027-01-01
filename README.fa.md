@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.webp">
+    <img src="docs/assets/banner-light.webp" alt="Cache-Meshy" width="720">
+  </picture>
+</p>
+
 # ‏Cache-Meshy
 
 ‏[English](README.md) · [مستندات فارسی](docs/fa/index.md)

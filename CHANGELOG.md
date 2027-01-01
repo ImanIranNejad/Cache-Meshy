@@ -4,6 +4,12 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.0
+
+### Added
+- New panel design with logo, favicon, color palettes, sidebar navigation
+  and command palette; project logo/banner assets and README banners.
+
 ## 0.4.1
 
 ### Fixed
