@@ -786,6 +786,7 @@ fn handle_management(
             send_json(stream, 200, &metrics_json(state), request.method == "HEAD")
         }
         ("GET", "/api/cache") => send_json(stream, 200, &inventory_json(state), false),
+        ("GET", "/api/system") => send_json(stream, 200, &crate::system::system_json(), false),
         ("POST", "/api/cache/pause") => {
             state.set_cache_paused(true);
             send_json(

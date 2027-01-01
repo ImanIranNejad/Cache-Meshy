@@ -106,12 +106,33 @@ html[data-theme=light] button.primary,html[data-theme=light] nav a[aria-current]
 .prefs{align-items:center}.prefs>button{flex:none}#cmdBtn{flex:1 1 120px;min-width:0}#cmdBtn span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 html[dir=rtl] .kv dd.mono{text-align:right}
 #hosts .hostcell{max-width:180px}
+
+.sys-strip{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.sys-pill{border:1px solid var(--line);border-radius:30px;padding:6px 14px;font-size:12.5px;color:var(--muted);background:color-mix(in srgb,var(--panel2) 70%,transparent)}
+.sys-pill b{color:var(--text)}
+.sys-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.sys-kpis .card{margin:0}
+.sys-big{font-size:30px;font-weight:800;line-height:1.25}
+.sys-big.warn{color:var(--warn)}.sys-big.bad{color:var(--bad)}
+.meter{height:9px;border-radius:9px;background:var(--line);overflow:hidden;margin:8px 0}
+.meter i{display:block;height:100%;background:var(--accent);transition:width .5s}
+.meter i.warn{background:var(--warn)}.meter i.bad{background:var(--bad)}
+.cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px}
+.core{border:1px solid var(--line);border-radius:12px;padding:10px}
+.core .meter{margin:6px 0 2px}
+.memstack{display:flex;height:16px;border-radius:9px;overflow:hidden;background:var(--line);margin:10px 0}
+.memstack i{display:block;height:100%}
+.dual{width:100%;height:90px;display:block;direction:ltr}
+.dual polyline{fill:none;stroke-width:2}
+.proc-scroll{max-height:420px}
+@media(max-width:1000px){.sys-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.sys-kpis{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
 <div class="app">
 <aside><div class="brand"><span class="logo" role="img" aria-label="Cache-Meshy"></span><b>Cache-Meshy</b></div>
-<nav><a href="#home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11l9-8 9 8M5 10v10h14V10"/></svg><span data-i18n="navHome"></span></a><a href="#files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"/></svg><span data-i18n="navFiles"></span></a><a href="#activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span data-i18n="navActivity"></span></a><a href="#maint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z"/></svg><span data-i18n="navMaint"></span></a><a href="#settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M9 4v6M15 14v6"/></svg><span data-i18n="navSettings"></span></a></nav>
+<nav><a href="#home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11l9-8 9 8M5 10v10h14V10"/></svg><span data-i18n="navHome"></span></a><a href="#server"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg><span data-i18n="navServer"></span></a><a href="#files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"/></svg><span data-i18n="navFiles"></span></a><a href="#activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span data-i18n="navActivity"></span></a><a href="#maint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z"/></svg><span data-i18n="navMaint"></span></a><a href="#settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M9 4v6M15 14v6"/></svg><span data-i18n="navSettings"></span></a></nav>
 <div class="sub" data-i18n="subtitle"></div></aside>
 <main>
 <div class="prefs">
@@ -132,6 +153,16 @@ html[dir=rtl] .kv dd.mono{text-align:right}
 <section class="card" id="saveCard"></section>
 <section class="grid" id="cards"></section>
 <section class="two"><div class="card"><div class="section-head"><h2 data-i18n="storageIntegrity"></h2><div class="toolbar"></div></div><div id="storage"></div></div><div class="card"><div class="section-head"><h2 data-i18n="hosts"></h2><div class="toolbar"></div></div><div id="hosts" class="scrollbox hosts-scroll"></div></div></section>
+</div>
+
+<div class="view" data-view="server">
+<section class="card"><div class="section-head"><h2 data-i18n="serverTitle"></h2></div><div id="sysStrip" class="sys-strip"></div></section>
+<section class="sys-kpis" id="sysKpis"></section>
+<section class="two"><div class="card"><div class="section-head"><h2 data-i18n="cpuCores"></h2></div><div id="sysCores" class="cores"></div></div>
+<div class="card"><div class="section-head"><h2 data-i18n="memory"></h2></div><div id="sysMem"></div></div></section>
+<section class="two"><div class="card"><div class="section-head"><h2 data-i18n="netIo"></h2></div><svg class="dual" id="sysNetChart" viewBox="0 0 600 90" preserveAspectRatio="none" aria-hidden="true"></svg><div id="sysNetLegend" class="legend"></div></div>
+<div class="card"><div class="section-head"><h2 data-i18n="diskIo"></h2></div><svg class="dual" id="sysDiskChart" viewBox="0 0 600 90" preserveAspectRatio="none" aria-hidden="true"></svg><div id="sysDiskLegend" class="legend"></div></div></section>
+<section class="card"><div class="section-head"><h2 data-i18n="topProcs"></h2><div class="toolbar"><input type="search" id="procSearch" data-i18n-aria="searchProcs"></div></div><div id="sysProcs" class="scrollbox proc-scroll"></div></section>
 </div>
 
 <div class="view" data-view="files"><section class="card"><div class="section-head"><h2 data-i18n="inventory"></h2><div class="toolbar"><input type="search" id="inventorySearch" data-i18n-aria="searchInventory"><span class="hint" id="inventoryCount"></span></div></div><div id="inventory" class="scrollbox inventory-scroll"></div></section></div>
@@ -175,8 +206,8 @@ confirmClear:'Delete all Microsoft cache files? The next download will come from
 done:'Done.',failed:'Failed',removed:'removed',checked:'checked',updated:'Panel updated',auto:'Refreshes every {s} seconds; scroll and filters are preserved. Counters survive restarts.',token:'Enter the Cache-Meshy management token:',denied:'Access denied; the token is incorrect.'}
 };
 I.fa.cmd='جستجوی صفحه یا دستور…';I.en.cmd='Search pages or commands…';I.fa.palette='تم';I.en.palette='Theme';
-Object.assign(I.fa,{navHome:'داشبورد',navFiles:'فایل‌ها',navActivity:'فعالیت',navMaint:'نگهداری',navSettings:'تنظیمات',hub:'سرور کش',integrityTitle:'سلامت و مسیرها',danger:'عملیات حساس',dangerHint:'این کارها قبل از اجرا تأیید می‌خواهند.',saveTitle:'سهم کش از کل دانلود',fromCache:'از کش',fromNet:'از اینترنت',gCap:'ظرفیت',gSec:'دسترسی و به‌روزرسانی',gNight:'نگهداری شبانه',gNet:'دانلود و شبکه'});
-Object.assign(I.en,{navHome:'Dashboard',navFiles:'Files',navActivity:'Activity',navMaint:'Maintenance',navSettings:'Settings',hub:'Cache server',integrityTitle:'Integrity and paths',danger:'Sensitive actions',dangerHint:'Each of these asks for confirmation first.',saveTitle:'Cache share of all downloads',fromCache:'From cache',fromNet:'From internet',gCap:'Capacity',gSec:'Access and updates',gNight:'Nightly maintenance',gNet:'Downloads and network'});
+Object.assign(I.fa,{navHome:'داشبورد',navServer:'سرور',serverTitle:'منابع سرور',cpuCores:'هسته‌های پردازنده',memory:'حافظه',netIo:'ورودی/خروجی شبکه',diskIo:'ورودی/خروجی دیسک',topProcs:'پرمصرف‌ترین پردازه‌ها',searchProcs:'جستجو در پردازه‌ها…',loadAvg:'بار میانگین',sysUptime:'روشن بودن سرور',thermal:'دما',swap:'Swap',usedLbl:'استفاده‌شده',cacheLbl:'کش سیستم',freeLbl:'آزاد',ownProc:'مصرف خود Cache-Meshy',procName:'پردازه',procUser:'کاربر',procState:'وضعیت',readLbl:'خواندن',writeLbl:'نوشتن',rxLbl:'دریافت',txLbl:'ارسال',perCore:'هسته',navFiles:'فایل‌ها',navActivity:'فعالیت',navMaint:'نگهداری',navSettings:'تنظیمات',hub:'سرور کش',integrityTitle:'سلامت و مسیرها',danger:'عملیات حساس',dangerHint:'این کارها قبل از اجرا تأیید می‌خواهند.',saveTitle:'سهم کش از کل دانلود',fromCache:'از کش',fromNet:'از اینترنت',gCap:'ظرفیت',gSec:'دسترسی و به‌روزرسانی',gNight:'نگهداری شبانه',gNet:'دانلود و شبکه'});
+Object.assign(I.en,{navHome:'Dashboard',navServer:'Server',serverTitle:'Server resources',cpuCores:'CPU cores',memory:'Memory',netIo:'Network I/O',diskIo:'Disk I/O',topProcs:'Top processes',searchProcs:'Search processes…',loadAvg:'Load average',sysUptime:'Server uptime',thermal:'Temperature',swap:'Swap',usedLbl:'Used',cacheLbl:'System cache',freeLbl:'Free',ownProc:'Cache-Meshy itself',procName:'Process',procUser:'User',procState:'State',readLbl:'Read',writeLbl:'Write',rxLbl:'Receive',txLbl:'Send',perCore:'Core',navFiles:'Files',navActivity:'Activity',navMaint:'Maintenance',navSettings:'Settings',hub:'Cache server',integrityTitle:'Integrity and paths',danger:'Sensitive actions',dangerHint:'Each of these asks for confirmation first.',saveTitle:'Cache share of all downloads',fromCache:'From cache',fromNet:'From internet',gCap:'Capacity',gSec:'Access and updates',gNight:'Nightly maintenance',gNet:'Downloads and network'});
 
 I.fa.refresh='تازه‌سازی';
 Object.assign(I.fa,{saveTitle:'سهم کش از دانلودهای قابل‌کش',confirmPrune:'فایل‌های کم‌استفاده و بدون سنجاق تا رسیدن به سقف کش مایکروسافت حذف شوند؟ فایل‌های سنجاق‌شده می‌مانند.',confirmClearKeep:'همه فایل‌های بدون سنجاق کش مایکروسافت حذف شوند؟ فایل‌های سنجاق‌شده می‌مانند و دانلود بعدی بقیه دوباره از اینترنت می‌آید.',confirmClearAll:'همه فایل‌های کش مایکروسافت، از جمله سنجاق‌شده‌ها، حذف شوند؟ دانلود بعدی دوباره از اینترنت می‌آید.',stale:'داده‌ها قدیمی‌اند؛ آخرین تلاش برای تازه‌سازی ناموفق بود',staleSection:'بخشی از داده‌ها تازه نشد',footerAutoOff:'تازه‌سازی خودکار خاموش است.',proxyLabel:'پروکسی',managementLabel:'مدیریت',refreshIntervalLabel:'فاصله تازه‌سازی خودکار',activityFilterLabel:'فیلتر نتیجه فعالیت',cancel:'لغو',tokenTitle:'توکن مدیریت',tokenHint:'برای این پنل توکن مدیریت تنظیم شده است. توکن را وارد کن تا داده‌ها خوانده شوند.',tokenLabel:'توکن مدیریت',tokenSubmit:'ورود',invalidField:'مقدار معتبر نیست',quotaOrder:'سقف کش مایکروسافت و مخزن نرم‌افزار نمی‌توانند از سقف کل بیشتر باشند.',prefetchInvalid:'آدرس پیش‌دانلود باید HTTP و از میزبان‌های مجاز مایکروسافت باشد',tokenBoth:'هم‌زمان نمی‌شود هم توکن جدید داد و هم حذف توکن را انتخاب کرد.',timeoutError:'مهلت اتصال به سرویس تمام شد.',timezone:'منطقه زمانی سرور',ipv4Only:'فقط IPv4 (اینترنت بدون IPv6)',timezoneHint:'خالی = ساعت محلی خود سرور. مثال: Asia/Tehran',timezoneInvalid:'منطقه زمانی معتبر نیست؛ نام IANA مثل Asia/Tehran وارد کن یا خالی بگذار.',systemLocal:'ساعت محلی سرور',nPrefetch:'پیش‌دانلود',nRefresh:'بازبینی',nStale:'قدیمی حذف‌شده',nVerified:'بررسی‌شده',nCorrupt:'خراب',nPruned:'هرس‌شده',nErrors:'خطا',overQuota:'بیش از سقف',nNotStored:'ذخیره‌نشده'});
@@ -194,6 +225,7 @@ $('palMenu').innerHTML=PALETTES.map((p,i)=>`<button type="button" data-pal="${i}
 function showPalettes(open){$('palMenu').hidden=!open;$('palBtn').setAttribute('aria-expanded',open)}
 let theme=localStorage.getItem('cache-meshy-theme')||'dark';
 let lastData=null,lastInventory=null,lastSettings=null,serverTimezone=null,busy=false,settingsDirty=false,wizardDismissed=false,loading=false,refreshTimer=null;
+let lastSystem=null,sysHist={cpu:[],ram:[],netRx:[],netTx:[],diskR:[],diskW:[]},procHover=false;
 let currentView='home',loadGen=0,pendingLoad=false,tokenPrompt=null,tokenSuppressedUntil=0,checkingUpdate=false,lastOkAt=null;
 const staleSections=new Set(),populatedRaw={};
 const REFRESH_CHOICES=[1,2,5,10,30];
@@ -334,10 +366,48 @@ const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{}
 if(!r.ok)throw new Error(r.status===401?t().denied:(data&&data.error)||text||r.status);
 return data}
 let pendingManual=false;
+
+function sysCls(v,w,c){return v==null?'':v>=c?'bad':v>=w?'warn':''}
+function pushHist(k,v){if(v==null||!isFinite(v))return;sysHist[k].push(v);if(sysHist[k].length>60)sysHist[k].shift()}
+function sparkPts(a,max){if(a.length<2)return'';const m=max||Math.max(...a,1);return a.map((v,i)=>`${(i/(a.length-1)*600).toFixed(1)},${(86-Math.min(v/m,1)*80).toFixed(1)}`).join(' ')}
+function dualChart(id,a,b){const el=$(id);if(!el)return;const m=Math.max(...a,...b,1);
+el.innerHTML=`<polyline points="${sparkPts(a,m)}" stroke="var(--good)"/><polyline points="${sparkPts(b,m)}" stroke="var(--accent2)"/>`}
+function fmtDur(sec){sec=Math.floor(sec||0);const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),mi=Math.floor(sec%3600/60);return (d?d+'d ':'')+h+'h '+mi+'m'}
+function renderSystem(){const d=lastSystem;if(!d)return;const L=t();
+pushHist('cpu',d.cpu&&d.cpu.percent);pushHist('ram',d.memory&&d.memory.percent);
+pushHist('netRx',d.network&&d.network.rx_bps);pushHist('netTx',d.network&&d.network.tx_bps);
+pushHist('diskR',d.disk_io&&d.disk_io.read_bps);pushHist('diskW',d.disk_io&&d.disk_io.write_bps);
+const pill=(k,v)=>v==null||v===''?'':`<span class="sys-pill">${esc(k)} <b class="ltr">${esc(String(v))}</b></span>`;
+$('sysStrip').innerHTML=pill('Host',d.hostname)+pill('OS',d.os)+pill('Kernel',d.kernel)
++pill(L.sysUptime,fmtDur(d.uptime_seconds))
++pill(L.loadAvg,d.load?[d.load.one,d.load.five,d.load.fifteen].map(x=>x==null?'–':Number(x).toFixed(2)).join(' / '):null)
++(d.thermal_c!=null?pill(L.thermal,Number(d.thermal_c).toFixed(0)+' °C'):'')
++`<span class="sys-pill">${esc(L.ownProc)} <b class="ltr">${(d.own_process&&d.own_process.cpu_percent!=null?Number(d.own_process.cpu_percent).toFixed(1)+'% · ':'')}${bytesHtml(d.own_process&&d.own_process.rss_bytes||0)}</b></span>`;
+const cpu=d.cpu||{},mem=d.memory||{},net=d.network||{},dio=d.disk_io||{};
+const kpi=(title,big,cls,meterPct,meterCls,sub)=>`<div class="card"><div class="label">${title}</div><div class="sys-big ${cls}"><span class="ltr">${big}</span></div>${meterPct!=null?`<div class="meter"><i class="${meterCls}" style="width:${Math.min(100,meterPct)}%"></i></div>`:''}<div class="hint">${sub}</div></div>`;
+$('sysKpis').innerHTML=
+kpi('CPU',cpu.percent==null?'…':Number(cpu.percent).toFixed(1)+'%',sysCls(cpu.percent,75,90),cpu.percent,sysCls(cpu.percent,75,90),
+`<span class="ltr">user ${cpu.user==null?'–':Number(cpu.user).toFixed(1)}% · sys ${cpu.system==null?'–':Number(cpu.system).toFixed(1)}% · iowait ${cpu.iowait==null?'–':Number(cpu.iowait).toFixed(1)}%</span>`)
++kpi('RAM',mem.percent==null?'…':Number(mem.percent).toFixed(1)+'%',sysCls(mem.percent,80,92),mem.percent,sysCls(mem.percent,80,92),
+`<span class="ltr">${bytesHtml(mem.used_bytes||0)} / ${bytesHtml(mem.total_bytes||0)}</span> · ${L.swap} <span class="ltr">${bytesHtml(mem.swap_used_bytes||0)} / ${bytesHtml(mem.swap_total_bytes||0)}</span>`)
++kpi(L.diskIo,`<span style="font-size:19px">↓ ${rateHtml(dio.read_bps)} · ↑ ${rateHtml(dio.write_bps)}</span>`,'',null,'',`${L.readLbl} / ${L.writeLbl}`)
++kpi(L.netIo,`<span style="font-size:19px">↓ ${rateHtml(net.rx_bps)} · ↑ ${rateHtml(net.tx_bps)}</span>`,'',null,'',`${L.rxLbl} / ${L.txLbl}`);
+$('sysCores').innerHTML=(d.cores||[]).map(c=>`<div class="core"><div class="label">${L.perCore} <span class="ltr">${c.core}</span></div><b class="ltr">${c.percent==null?'…':Number(c.percent).toFixed(0)+'%'}</b><div class="meter"><i class="${sysCls(c.percent,75,90)}" style="width:${Math.min(100,c.percent||0)}%"></i></div></div>`).join('')||`<div class="empty">${L.noData}</div>`;
+const tot=mem.total_bytes||1,usedP=(mem.used_bytes||0)/tot*100,cacheP=Math.min(100-usedP,((mem.cached_bytes||0)+(mem.buffers_bytes||0))/tot*100);
+$('sysMem').innerHTML=`<div class="memstack"><i style="width:${usedP}%;background:var(--accent)"></i><i style="width:${cacheP}%;background:var(--good)"></i></div>
+<div class="legend"><span><i class="sw cmshare"></i>${L.usedLbl} <span class="ltr">${bytesHtml(mem.used_bytes||0)}</span></span><span><i class="sw" style="background:var(--good)"></i>${L.cacheLbl} <span class="ltr">${bytesHtml((mem.cached_bytes||0)+(mem.buffers_bytes||0))}</span></span><span><i class="sw"></i>${L.freeLbl} <span class="ltr">${bytesHtml(mem.free_bytes||0)}</span></span></div>
+<div class="hint" style="margin-top:8px">${L.swap}: <span class="ltr">${bytesHtml(mem.swap_used_bytes||0)} / ${bytesHtml(mem.swap_total_bytes||0)}</span></div>`;
+dualChart('sysNetChart',sysHist.netRx,sysHist.netTx);dualChart('sysDiskChart',sysHist.diskR,sysHist.diskW);
+$('sysNetLegend').innerHTML=`<span><i class="sw" style="background:var(--good)"></i>${L.rxLbl} <span class="ltr">${rateHtml(net.rx_bps)}</span></span><span><i class="sw" style="background:var(--accent2)"></i>${L.txLbl} <span class="ltr">${rateHtml(net.tx_bps)}</span></span>`;
+$('sysDiskLegend').innerHTML=`<span><i class="sw" style="background:var(--good)"></i>${L.readLbl} <span class="ltr">${rateHtml(dio.read_bps)}</span></span><span><i class="sw" style="background:var(--accent2)"></i>${L.writeLbl} <span class="ltr">${rateHtml(dio.write_bps)}</span></span>`;
+if(!procHover)renderProcs()}
+function renderProcs(){const d=lastSystem;if(!d)return;const L=t();const q=($('procSearch').value||'').toLowerCase();
+const rows=(d.processes||[]).filter(p=>!q||String(p.name).toLowerCase().includes(q)||String(p.pid).includes(q)||String(p.user).toLowerCase().includes(q));
+$('sysProcs').innerHTML=rows.length?`<table><thead><tr><th>${L.procName}</th><th>PID</th><th>${L.procUser}</th><th>${L.procState}</th><th>CPU</th><th>RAM</th></tr></thead><tbody>${rows.map(p=>`<tr><td class="ltr" style="text-align:start">${esc(p.name)}</td><td class="ltr">${p.pid}</td><td class="ltr">${esc(p.user||'')}</td><td class="ltr">${esc(p.state||'')}</td><td class="ltr">${p.cpu_percent==null?'…':Number(p.cpu_percent).toFixed(1)+'%'}</td><td class="ltr">${bytesHtml(p.rss_bytes||0)}</td></tr>`).join('')}</tbody></table>`:`<div class="empty">${L.noData}</div>`}
 async function load(manual=false){if(manual)tokenSuppressedUntil=0;
 if(loading){pendingLoad=true;pendingManual=pendingManual||manual;return}
 loading=true;syncButtons();const gen=loadGen;
-try{const [m,i,st]=await Promise.allSettled([api('/api/metrics'),api('/api/cache'),api('/api/settings')]);
+try{const [m,i,st,sy]=await Promise.allSettled([api('/api/metrics'),api('/api/cache'),api('/api/settings'),api('/api/system')]);
 if(gen!==loadGen){pendingLoad=true;return}
 if(m.status==='fulfilled'){lastOkAt=new Date();staleSections.delete('metrics');render(m.value)}
 else{staleSections.add('metrics');$('healthDot').className='dot bad';$('healthText').textContent=t().offline;$('healthMeta').textContent=String((m.reason&&m.reason.message)||m.reason)}
@@ -348,6 +418,8 @@ const ae=document.activeElement,formFocused=!!(ae&&($('settingsForm').contains(a
 if(!settingsDirty&&!formFocused)populateForms(st.value);
 if(!updateCheckedOnce){updateCheckedOnce=true;if(!st.value.updates||st.value.updates.check_on_panel_load!==false)checkUpdate(false);else api('/api/update/status').then(renderUpdate).catch(()=>{})}}
 else staleSections.add('settings');
+if(sy.status==='fulfilled'){staleSections.delete('system');lastSystem=sy.value;if(currentView==='server')renderSystem()}
+else staleSections.add('system');
 markStale();
 }finally{loading=false;syncButtons();if(pendingLoad){pendingLoad=false;const pm=pendingManual;pendingManual=false;load(pm)}}}
 async function action(fn,success){if(busy)return;busy=true;loadGen++;tokenSuppressedUntil=0;syncButtons();
@@ -382,8 +454,11 @@ if(!r.ok){toast(`${t().failed}: ${r.status}`,true);return}
 const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);
 const cd=r.headers.get('Content-Disposition')||'';const m=cd.match(/filename="?([^"]+)"?/);a.download=m?m[1]:'cache-meshy-diagnostics.txt';
 document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),5000)};
+$('procSearch').addEventListener('input',()=>renderProcs());
+$('sysProcs').addEventListener('mouseenter',()=>procHover=true);
+$('sysProcs').addEventListener('mouseleave',()=>{procHover=false;renderProcs()});
 $('activityFilter').addEventListener('change',()=>{$('activity').scrollTop=0;renderActivity()});
-$('langBtn').onclick=()=>{lang=lang==='fa'?'en':'fa';applyChrome();buildForms();if(lastData)render(lastData,false);if(currentView==='files')renderInventory();markStale()};
+$('langBtn').onclick=()=>{lang=lang==='fa'?'en':'fa';applyChrome();buildForms();if(lastData)render(lastData,false);if(currentView==='files')renderInventory();if(currentView==='server')renderSystem();markStale()};
 $('themeBtn').onclick=()=>{theme=theme==='dark'?'light':'dark';applyChrome()};
 $('refreshBtn').onclick=()=>load(true);
 
@@ -506,7 +581,7 @@ if($('autoRefresh').checked)refreshTimer=setInterval(()=>{if(!document.hidden&&!
 $('refreshInterval').value=String(refreshSeconds);
 $('refreshInterval').addEventListener('change',e=>{refreshSeconds=Number(e.target.value);localStorage.setItem('cache-meshy-refresh-seconds',String(refreshSeconds));scheduleRefresh();updateFooter()});
 $('autoRefresh').addEventListener('change',()=>{scheduleRefresh();updateFooter()});
-function route(){const v=['home','files','activity','maint','settings'].includes(location.hash.slice(1))?location.hash.slice(1):'home';currentView=v;document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.dataset.view===v));document.querySelectorAll('nav a').forEach(a=>a.hash==='#'+v?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));scrollTo(0,0);if(lastData)render(lastData,false);if(v==='files')renderInventory()}
+function route(){const v=['home','server','files','activity','maint','settings'].includes(location.hash.slice(1))?location.hash.slice(1):'home';currentView=v;document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.dataset.view===v));document.querySelectorAll('nav a').forEach(a=>a.hash==='#'+v?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));scrollTo(0,0);if(lastData)render(lastData,false);if(v==='files')renderInventory();if(v==='server')renderSystem()}
 addEventListener('hashchange',route);addEventListener('keydown',e=>{if(e.key==='Escape'&&$('wizardOverlay').classList.contains('open'))$('wizardLaterBtn').click()});route();
 $('palBtn').onclick=()=>showPalettes($('palMenu').hidden);
 $('palMenu').onclick=e=>{e.stopPropagation();const b=e.target.closest('[data-pal]');if(!b)return;palette=Number(b.dataset.pal);localStorage.setItem('cache-meshy-palette',palette);applyPalette()};

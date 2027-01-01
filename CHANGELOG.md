@@ -9,6 +9,18 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.6.3
+
+### Added
+- Server resource monitoring: a dedicated Server view in the panel
+  (health strip with hostname/OS/kernel/uptime/load average and
+  temperature when a sensor exists; CPU with user/system/iowait and
+  per-core bars; RAM and swap with a used/cache/free composition
+  bar; live disk and network I/O charts; top-15 processes by CPU
+  with search and pause-on-hover; Cache-Meshy's own CPU/RAM).
+  Backed by `GET /api/system` reading `/proc` directly, no new
+  dependencies, same management-token protection.
+
 ## 0.6.2
 
 ### Fixed

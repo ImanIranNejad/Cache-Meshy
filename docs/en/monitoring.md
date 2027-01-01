@@ -81,6 +81,14 @@ Available controls (all on the management listener, all token-protected when
 - **Delete one, prune to quota, clear cache:** clearing asks for confirmation
   in the panel and requires `confirm:true` in the API.
 - **Reset stats:** zeroes counters and the activity log; cached files stay.
+- **Server resources:** the Server view shows hostname/OS/kernel,
+  uptime, load average and temperature (when a sensor exists), CPU
+  overall (user/system/iowait) and per-core bars, RAM/swap with a
+  used/cache/free bar, live disk and network I/O charts, the top 15
+  processes by CPU (searchable; hovering pauses the table), and
+  Cache-Meshy's own CPU/RAM. Data comes from `GET /api/system`,
+  read from `/proc` with no extra agent; rates are deltas between
+  samples, so the first sample after opening shows `…`.
 - **Download diagnostic log:** button beside the activity log downloads
   one text file (`cache-meshy-diagnostics-<timestamp>.txt`) with the
   version, effective settings with secrets redacted, the metrics JSON

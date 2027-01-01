@@ -274,6 +274,20 @@ fn management_token_protects_apis_but_not_panel_page_or_health() {
         "{diag}"
     );
     assert!(!diag.contains("test-token"), "token leaked: {diag}");
+    // Server resources: same token auth, /proc-backed shape.
+    let denied_sys = request(
+        address,
+        "GET /api/system HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(denied_sys.contains("401 Unauthorized"), "{denied_sys}");
+    let sys = request(
+        address,
+        "GET /api/system HTTP/1.1\r\nHost: localhost\r\nX-Cache-Meshy-Token: test-token\r\n\r\n",
+    );
+    assert!(sys.contains("200 OK"), "{sys}");
+    assert!(sys.contains("\"cores\""), "{sys}");
+    assert!(sys.contains("\"processes\""), "{sys}");
+    assert!(sys.contains("\"own_process\""), "{sys}");
     let _ = fs::remove_dir_all(root);
 }
 
