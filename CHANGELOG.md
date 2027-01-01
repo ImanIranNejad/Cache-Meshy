@@ -9,6 +9,14 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.6.5
+
+### Added
+- CPU, RAM and disk usage cards on the main dashboard home too, not
+  only in the Server view: live percentage, usage bar with
+  warning/critical colors, used/total for RAM and disk, updating
+  with the panel refresh; clicking a card opens the Server view.
+
 ## 0.6.4
 
 ### Added

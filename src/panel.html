@@ -127,6 +127,11 @@ html[dir=rtl] .kv dd.mono{text-align:right}
 .proc-scroll{max-height:420px}
 @media(max-width:1000px){.sys-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.sys-kpis{grid-template-columns:minmax(0,1fr)}}
+.home-sys{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.home-sys a.card{margin:0;color:var(--text);text-decoration:none;display:block}
+.home-sys a.card:hover{border-color:var(--accent)}
+.home-sys .sys-big{font-size:26px}
+@media(max-width:760px){.home-sys{grid-template-columns:minmax(0,1fr)}}
 .gh-link{display:flex;gap:10px;align-items:center;padding:11px;border:1px solid var(--line);border-radius:14px;color:var(--text);text-decoration:none;background:color-mix(in srgb,var(--panel) 72%,transparent)}
 .gh-link:hover{border-color:var(--accent);background:var(--panel)}
 .gh-link svg{width:26px;height:26px;flex:none;fill:currentColor}
@@ -158,6 +163,7 @@ html[dir=rtl] .kv dd.mono{text-align:right}
 <section class="card flow"><div class="end"><div class="label" data-i18n="internetSpeed"></div><div class="speed-value" id="speedInternet">…</div><div class="hint" id="speedInternetHint"></div><svg class="spark" id="sparkInternet" viewBox="0 0 300 44" preserveAspectRatio="none" aria-hidden="true"></svg></div><div class="wire" id="wireIn" style="--c:var(--accent2)"></div><div class="hub" data-i18n="hub"></div><div class="wire" id="wireOut" style="--c:var(--good)"></div><div class="end"><div class="label" data-i18n="clientSpeed"></div><div class="speed-value" id="speedClient">…</div><div class="hint" id="speedClientHint"></div><svg class="spark" id="sparkClient" viewBox="0 0 300 44" preserveAspectRatio="none" aria-hidden="true"></svg></div></section>
 <section class="card" id="saveCard"></section>
 <section class="grid" id="cards"></section>
+<section class="home-sys" id="homeSys" aria-label="Server resources"></section>
 <section class="two"><div class="card"><div class="section-head"><h2 data-i18n="storageIntegrity"></h2><div class="toolbar"></div></div><div id="storage"></div></div><div class="card"><div class="section-head"><h2 data-i18n="hosts"></h2><div class="toolbar"></div></div><div id="hosts" class="scrollbox hosts-scroll"></div></div></section>
 </div>
 
@@ -212,8 +218,8 @@ confirmClear:'Delete all Microsoft cache files? The next download will come from
 done:'Done.',failed:'Failed',removed:'removed',checked:'checked',updated:'Panel updated',auto:'Refreshes every {s} seconds; scroll and filters are preserved. Counters survive restarts.',token:'Enter the Cache-Meshy management token:',denied:'Access denied; the token is incorrect.'}
 };
 I.fa.cmd='جستجوی صفحه یا دستور…';I.en.cmd='Search pages or commands…';I.fa.palette='تم';I.en.palette='Theme';
-Object.assign(I.fa,{navHome:'داشبورد',navServer:'سرور',serverTitle:'منابع سرور',cpuCores:'هسته‌های پردازنده',memory:'حافظه',netIo:'ورودی/خروجی شبکه',diskIo:'ورودی/خروجی دیسک',topProcs:'پرمصرف‌ترین پردازه‌ها',searchProcs:'جستجو در پردازه‌ها…',loadAvg:'بار میانگین',sysUptime:'روشن بودن سرور',thermal:'دما',swap:'Swap',usedLbl:'استفاده‌شده',cacheLbl:'کش سیستم',freeLbl:'آزاد',ownProc:'مصرف خود Cache-Meshy',procName:'پردازه',procUser:'کاربر',procState:'وضعیت',readLbl:'خواندن',writeLbl:'نوشتن',rxLbl:'دریافت',txLbl:'ارسال',perCore:'هسته',navFiles:'فایل‌ها',navActivity:'فعالیت',navMaint:'نگهداری',navSettings:'تنظیمات',hub:'سرور کش',integrityTitle:'سلامت و مسیرها',danger:'عملیات حساس',dangerHint:'این کارها قبل از اجرا تأیید می‌خواهند.',saveTitle:'سهم کش از کل دانلود',fromCache:'از کش',fromNet:'از اینترنت',gCap:'ظرفیت',gSec:'دسترسی و به‌روزرسانی',gNight:'نگهداری شبانه',gNet:'دانلود و شبکه'});
-Object.assign(I.en,{navHome:'Dashboard',navServer:'Server',serverTitle:'Server resources',cpuCores:'CPU cores',memory:'Memory',netIo:'Network I/O',diskIo:'Disk I/O',topProcs:'Top processes',searchProcs:'Search processes…',loadAvg:'Load average',sysUptime:'Server uptime',thermal:'Temperature',swap:'Swap',usedLbl:'Used',cacheLbl:'System cache',freeLbl:'Free',ownProc:'Cache-Meshy itself',procName:'Process',procUser:'User',procState:'State',readLbl:'Read',writeLbl:'Write',rxLbl:'Receive',txLbl:'Send',perCore:'Core',navFiles:'Files',navActivity:'Activity',navMaint:'Maintenance',navSettings:'Settings',hub:'Cache server',integrityTitle:'Integrity and paths',danger:'Sensitive actions',dangerHint:'Each of these asks for confirmation first.',saveTitle:'Cache share of all downloads',fromCache:'From cache',fromNet:'From internet',gCap:'Capacity',gSec:'Access and updates',gNight:'Nightly maintenance',gNet:'Downloads and network'});
+Object.assign(I.fa,{navHome:'داشبورد',navServer:'سرور',serverTitle:'منابع سرور',cpuLbl:'پردازنده',ramLbl:'حافظه رم',diskLbl:'دیسک',cpuCores:'هسته‌های پردازنده',memory:'حافظه',netIo:'ورودی/خروجی شبکه',diskIo:'ورودی/خروجی دیسک',topProcs:'پرمصرف‌ترین پردازه‌ها',searchProcs:'جستجو در پردازه‌ها…',loadAvg:'بار میانگین',sysUptime:'روشن بودن سرور',thermal:'دما',swap:'Swap',usedLbl:'استفاده‌شده',cacheLbl:'کش سیستم',freeLbl:'آزاد',ownProc:'مصرف خود Cache-Meshy',procName:'پردازه',procUser:'کاربر',procState:'وضعیت',readLbl:'خواندن',writeLbl:'نوشتن',rxLbl:'دریافت',txLbl:'ارسال',perCore:'هسته',navFiles:'فایل‌ها',navActivity:'فعالیت',navMaint:'نگهداری',navSettings:'تنظیمات',hub:'سرور کش',integrityTitle:'سلامت و مسیرها',danger:'عملیات حساس',dangerHint:'این کارها قبل از اجرا تأیید می‌خواهند.',saveTitle:'سهم کش از کل دانلود',fromCache:'از کش',fromNet:'از اینترنت',gCap:'ظرفیت',gSec:'دسترسی و به‌روزرسانی',gNight:'نگهداری شبانه',gNet:'دانلود و شبکه'});
+Object.assign(I.en,{navHome:'Dashboard',navServer:'Server',serverTitle:'Server resources',cpuLbl:'CPU',ramLbl:'RAM',diskLbl:'Disk',cpuCores:'CPU cores',memory:'Memory',netIo:'Network I/O',diskIo:'Disk I/O',topProcs:'Top processes',searchProcs:'Search processes…',loadAvg:'Load average',sysUptime:'Server uptime',thermal:'Temperature',swap:'Swap',usedLbl:'Used',cacheLbl:'System cache',freeLbl:'Free',ownProc:'Cache-Meshy itself',procName:'Process',procUser:'User',procState:'State',readLbl:'Read',writeLbl:'Write',rxLbl:'Receive',txLbl:'Send',perCore:'Core',navFiles:'Files',navActivity:'Activity',navMaint:'Maintenance',navSettings:'Settings',hub:'Cache server',integrityTitle:'Integrity and paths',danger:'Sensitive actions',dangerHint:'Each of these asks for confirmation first.',saveTitle:'Cache share of all downloads',fromCache:'From cache',fromNet:'From internet',gCap:'Capacity',gSec:'Access and updates',gNight:'Nightly maintenance',gNet:'Downloads and network'});
 
 I.fa.refresh='تازه‌سازی';
 Object.assign(I.fa,{saveTitle:'سهم کش از دانلودهای قابل‌کش',confirmPrune:'فایل‌های کم‌استفاده و بدون سنجاق تا رسیدن به سقف کش مایکروسافت حذف شوند؟ فایل‌های سنجاق‌شده می‌مانند.',confirmClearKeep:'همه فایل‌های بدون سنجاق کش مایکروسافت حذف شوند؟ فایل‌های سنجاق‌شده می‌مانند و دانلود بعدی بقیه دوباره از اینترنت می‌آید.',confirmClearAll:'همه فایل‌های کش مایکروسافت، از جمله سنجاق‌شده‌ها، حذف شوند؟ دانلود بعدی دوباره از اینترنت می‌آید.',stale:'داده‌ها قدیمی‌اند؛ آخرین تلاش برای تازه‌سازی ناموفق بود',staleSection:'بخشی از داده‌ها تازه نشد',footerAutoOff:'تازه‌سازی خودکار خاموش است.',proxyLabel:'پروکسی',managementLabel:'مدیریت',refreshIntervalLabel:'فاصله تازه‌سازی خودکار',activityFilterLabel:'فیلتر نتیجه فعالیت',cancel:'لغو',tokenTitle:'توکن مدیریت',tokenHint:'برای این پنل توکن مدیریت تنظیم شده است. توکن را وارد کن تا داده‌ها خوانده شوند.',tokenLabel:'توکن مدیریت',tokenSubmit:'ورود',invalidField:'مقدار معتبر نیست',quotaOrder:'سقف کش مایکروسافت و مخزن نرم‌افزار نمی‌توانند از سقف کل بیشتر باشند.',prefetchInvalid:'آدرس پیش‌دانلود باید HTTP و از میزبان‌های مجاز مایکروسافت باشد',tokenBoth:'هم‌زمان نمی‌شود هم توکن جدید داد و هم حذف توکن را انتخاب کرد.',timeoutError:'مهلت اتصال به سرویس تمام شد.',timezone:'منطقه زمانی سرور',ipv4Only:'فقط IPv4 (اینترنت بدون IPv6)',timezoneHint:'خالی = ساعت محلی خود سرور. مثال: Asia/Tehran',timezoneInvalid:'منطقه زمانی معتبر نیست؛ نام IANA مثل Asia/Tehran وارد کن یا خالی بگذار.',systemLocal:'ساعت محلی سرور',nPrefetch:'پیش‌دانلود',nRefresh:'بازبینی',nStale:'قدیمی حذف‌شده',nVerified:'بررسی‌شده',nCorrupt:'خراب',nPruned:'هرس‌شده',nErrors:'خطا',overQuota:'بیش از سقف',nNotStored:'ذخیره‌نشده'});
@@ -307,7 +313,7 @@ card(t().localServed,bytesHtml(d.total_local_bytes_served),`${esc(t().rejected)}
 ].join('');
 document.querySelectorAll('#cards .card').forEach((c,i)=>c.insertAdjacentHTML('afterbegin',`<svg class="ci" viewBox="0 0 24 24" aria-hidden="true"><path d="${CARD_ICONS[i]}"/></svg>`));
 
-$('storage').innerHTML=((d.disk&&d.disk.disks)||[]).map(x=>diskBlock(x,(d.disk&&d.disk.breakdown)||{})).join('<br>')+'<br>'+storageBlock(t().microsoftCache,d.cached_bytes,d.quotas.microsoft_bytes,`${num(d.cached_objects)} ${t().objects}`)+'<br>'+storageBlock(t().softwareRepo,d.software_stored_bytes,d.quotas.software_bytes,`${num(d.software_apps)} ${t().apps} · ${num(d.software_versions)} ${t().versions}`)+'<br>'+integrityHtml;}
+$('storage').innerHTML=((d.disk&&d.disk.disks)||[]).map(x=>diskBlock(x,(d.disk&&d.disk.breakdown)||{})).join('<br>')+'<br>'+storageBlock(t().microsoftCache,d.cached_bytes,d.quotas.microsoft_bytes,`${num(d.cached_objects)} ${t().objects}`)+'<br>'+storageBlock(t().softwareRepo,d.software_stored_bytes,d.quotas.software_bytes,`${num(d.software_apps)} ${t().apps} · ${num(d.software_versions)} ${t().versions}`)+'<br>'+integrityHtml;renderHomeSys()}
 if(currentView==='maint')$('integrity').innerHTML=integrityHtml;
 if(currentView==='home'&&!selectingIn('hosts'))preserveScroll(['hosts'],()=>{
 const hosts=d.top_hosts||[];
@@ -379,6 +385,13 @@ function sparkPts(a,max){if(a.length<2)return'';const m=max||Math.max(...a,1);re
 function dualChart(id,a,b){const el=$(id);if(!el)return;const m=Math.max(...a,...b,1);
 el.innerHTML=`<polyline points="${sparkPts(a,m)}" stroke="var(--good)"/><polyline points="${sparkPts(b,m)}" stroke="var(--accent2)"/>`}
 function fmtDur(sec){sec=Math.floor(sec||0);const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),mi=Math.floor(sec%3600/60);return (d?d+'d ':'')+h+'h '+mi+'m'}
+function renderHomeSys(){const el=$('homeSys');if(!el)return;const L=t();const d=lastSystem||{};const cpu=d.cpu||{},mem=d.memory||{};
+const disks=(lastData&&lastData.disk&&lastData.disk.disks)||[];const dk=disks.find(x=>x&&x.total_bytes)||null;
+const dkPct=dk&&dk.total_bytes?Math.min(100,(dk.used_bytes!=null?dk.used_bytes:(dk.total_bytes-(dk.available_bytes||0)))*100/dk.total_bytes):null;
+const card=(title,pct,w,c,sub)=>`<a class="card" href="#server"><div class="label">${title}</div><div class="sys-big ${sysCls(pct,w,c)}"><span class="ltr">${pct==null?'…':Number(pct).toFixed(1)+'%'}</span></div><div class="meter"><i class="${sysCls(pct,w,c)}" style="width:${Math.min(100,pct||0)}%"></i></div><div class="hint">${sub}</div></a>`;
+el.innerHTML=card(L.cpuLbl,cpu.percent,75,90,`<span class="ltr">user ${cpu.user==null?'–':Number(cpu.user).toFixed(1)}% · sys ${cpu.system==null?'–':Number(cpu.system).toFixed(1)}% · iowait ${cpu.iowait==null?'–':Number(cpu.iowait).toFixed(1)}%</span>`)
++card(L.ramLbl,mem.percent,80,92,`<span class="ltr">${bytesHtml(mem.used_bytes||0)} / ${bytesHtml(mem.total_bytes||0)}</span>`)
++card(L.diskLbl,dkPct,80,92,dk?`<span class="ltr">${bytesHtml(dk.used_bytes!=null?dk.used_bytes:dk.total_bytes-(dk.available_bytes||0))} / ${bytesHtml(dk.total_bytes)}</span> · <span class="mono ltr">${esc(dk.mount_point||dk.path||'')}</span>`:esc(L.diskUnknown))}
 function renderSystem(){const d=lastSystem;if(!d)return;const L=t();
 pushHist('cpu',d.cpu&&d.cpu.percent);pushHist('ram',d.memory&&d.memory.percent);
 pushHist('netRx',d.network&&d.network.rx_bps);pushHist('netTx',d.network&&d.network.tx_bps);
@@ -424,7 +437,7 @@ const ae=document.activeElement,formFocused=!!(ae&&($('settingsForm').contains(a
 if(!settingsDirty&&!formFocused)populateForms(st.value);
 if(!updateCheckedOnce){updateCheckedOnce=true;if(!st.value.updates||st.value.updates.check_on_panel_load!==false)checkUpdate(false);else api('/api/update/status').then(renderUpdate).catch(()=>{})}}
 else staleSections.add('settings');
-if(sy.status==='fulfilled'){staleSections.delete('system');lastSystem=sy.value;if(currentView==='server')renderSystem()}
+if(sy.status==='fulfilled'){staleSections.delete('system');lastSystem=sy.value;renderHomeSys();if(currentView==='server')renderSystem()}
 else staleSections.add('system');
 markStale();
 }finally{loading=false;syncButtons();if(pendingLoad){pendingLoad=false;const pm=pendingManual;pendingManual=false;load(pm)}}}
