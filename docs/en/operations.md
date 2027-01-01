@@ -71,3 +71,9 @@ and does not need backup. Observation logs are worth keeping during phase 0.
   or the router address-list did not contain the destination.
 - Disk filling: check `cached_bytes`, quotas and observation logs; pinned
   objects are skipped by quota pruning.
+- Panel update fails or the new version misbehaves: the previous binary
+  is kept at `/var/lib/cache-meshy/bin/cache-meshy.prev`. Roll back with
+  `sudo cp /var/lib/cache-meshy/bin/cache-meshy.prev /var/lib/cache-meshy/bin/cache-meshy`
+  and `sudo systemctl restart cache-meshy`. If the panel says the binary
+  directory is not writable, the install still uses the old layout; rerun
+  the one-line installer once to migrate.

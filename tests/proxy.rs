@@ -490,6 +490,31 @@ fn settings_wizard_service_and_nightly_controls_work() {
     }
     assert!(nightly.contains("\"prefetch_stored\":1"), "{nightly}");
     assert!(nightly.contains("\"last_result\":\"ok\""), "{nightly}");
+    // Panel self-update: status is local (no network), apply needs confirm.
+    let update_status = request(
+        address,
+        "GET /api/update/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(
+        update_status.contains(&format!(
+            "\"current_version\":\"{}\"",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{update_status}"
+    );
+    assert!(
+        update_status.contains("\"check_on_panel_load\":true"),
+        "{update_status}"
+    );
+    let apply_no_confirm = request(
+        address,
+        "POST /api/update/apply HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(apply_no_confirm.contains("400"), "{apply_no_confirm}");
+    let panel = request(address, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(panel.contains("updateCheckBtn"), "panel has update section");
+    assert!(panel.contains("updateApplyBtn"), "panel has update button");
+
     let inventory = request(
         address,
         "GET /api/cache HTTP/1.1\r\nHost: localhost\r\n\r\n",

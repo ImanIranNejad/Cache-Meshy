@@ -10,3 +10,4 @@ pub mod range;
 pub mod server;
 pub mod software;
 pub mod store;
+pub mod update;

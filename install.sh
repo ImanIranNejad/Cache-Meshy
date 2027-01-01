@@ -54,10 +54,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 BIN_PATH="${PREFIX}/usr/local/bin/cache-meshy"
+# Runnable binary lives under the data dir, owned by the service user,
+# so the panel can self-update it. /usr/local/bin/cache-meshy is a
+# symlink to it for CLI use.
+DATA_DIR="${PREFIX}/var/lib/cache-meshy"
+RUN_BIN="${DATA_DIR}/bin/cache-meshy"
 CONFIG_DIR="${PREFIX}/etc/cache-meshy"
 CONFIG_PATH="${CONFIG_DIR}/config.toml"
 CATALOG_PATH="${CONFIG_DIR}/software.toml"
-DATA_DIR="${PREFIX}/var/lib/cache-meshy"
 LOG_DIR="${PREFIX}/var/log/cache-meshy"
 UNIT_PATH="${PREFIX}/etc/systemd/system/cache-meshy.service"
 
@@ -133,7 +137,7 @@ ensure_user() {
 
 ensure_dirs() {
   run install -d -m 0755 "$(dirname "$BIN_PATH")" "$CONFIG_DIR" \
-    "$DATA_DIR/cache" "$DATA_DIR/software" "$LOG_DIR" "$(dirname "$UNIT_PATH")"
+    "$DATA_DIR/bin" "$DATA_DIR/cache" "$DATA_DIR/software" "$LOG_DIR" "$(dirname "$UNIT_PATH")"
   if [[ -z "$PREFIX" && "$DRY_RUN" == 0 ]]; then
     chown -R cache-meshy:cache-meshy "$DATA_DIR" "$LOG_DIR"
     # The panel writes settings back to config.toml, so the service user
@@ -193,6 +197,11 @@ verify_all = true
 prune_to_quota = true
 cleanup_tmp_after_hours = 24
 cleanup_quarantine_after_days = 30
+
+[updates]
+# Check GitHub once when the panel loads; updating itself is always a
+# manual button press in the panel.
+check_on_panel_load = true
 EOF
   chmod 0600 "$CONFIG_PATH"
   if [[ -z "$PREFIX" ]]; then
@@ -235,7 +244,7 @@ Wants=network-online.target
 Type=simple
 User=cache-meshy
 Group=cache-meshy
-ExecStart=${PREFIX}/usr/local/bin/cache-meshy serve --config ${PREFIX}/etc/cache-meshy/config.toml
+ExecStart=${RUN_BIN} serve --config ${PREFIX}/etc/cache-meshy/config.toml
 Restart=always
 RestartSec=3
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -332,7 +341,13 @@ install_binary() {
       build_from_source
     fi
   fi
-  run install -m 0755 "$BINARY_PATH" "$BIN_PATH"
+  run install -m 0755 "$BINARY_PATH" "$RUN_BIN"
+  if [[ -z "$PREFIX" && "$DRY_RUN" == 0 ]]; then
+    chown cache-meshy:cache-meshy "$RUN_BIN"
+    chmod 0755 "$RUN_BIN"
+  fi
+  # CLI entry point; replaces the old root-owned copy on migration.
+  run ln -sfn "$RUN_BIN" "$BIN_PATH"
 }
 
 management_port() {
@@ -387,7 +402,7 @@ uninstall() {
   if [[ -z "$PREFIX" ]]; then
     run systemctl disable --now cache-meshy.service || true
   fi
-  run rm -f "$BIN_PATH" "$UNIT_PATH"
+  run rm -f "$BIN_PATH" "$UNIT_PATH" "$RUN_BIN" "${RUN_BIN}.prev"
   if [[ -z "$PREFIX" ]]; then
     run systemctl daemon-reload || true
   fi
@@ -426,6 +441,7 @@ main() {
   log "  Data:    $DATA_DIR"
   log "  Logs:    journalctl -u cache-meshy -f"
   log "  Health:  curl http://127.0.0.1:$(management_port)/healthz"
+  log "  Binary:  $RUN_BIN (panel self-update replaces this; CLI: $BIN_PATH)"
   log "  Panel:   http://<cache-vm-ip>:$(management_port)/"
   log "           (on this VM: http://127.0.0.1:$(management_port)/)"
   log "  Metrics: curl http://127.0.0.1:$(management_port)/api/metrics"

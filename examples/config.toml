@@ -63,3 +63,8 @@ verify_all = true
 prune_to_quota = true
 cleanup_tmp_after_hours = 24
 cleanup_quarantine_after_days = 30
+
+[updates]
+# Check GitHub once when the panel loads (cached server-side). Installing
+# an update is always a manual button press in the panel.
+check_on_panel_load = true

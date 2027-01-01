@@ -9,6 +9,7 @@ use crate::panel::PANEL_HTML;
 use crate::range::parse_range;
 use crate::software::{version_path, Catalog};
 use crate::store::{now, ObjectMeta, Store, VerifyStatus};
+use crate::update::{apply_update, check_latest, current_version, ReleaseInfo};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -46,6 +47,17 @@ pub struct AppState {
     restart_enabled: AtomicBool,
     restart_requested: AtomicBool,
     disk_cache: Mutex<Option<(Instant, serde_json::Value)>>,
+    update_cache: Mutex<Option<(Instant, ReleaseInfo)>>,
+    update_status: Mutex<UpdateStatus>,
+    update_running: AtomicBool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UpdateStatus {
+    state: String,
+    message: String,
+    checked_at: u64,
+    error: String,
 }
 
 impl AppState {
@@ -87,6 +99,12 @@ impl AppState {
             restart_enabled: AtomicBool::new(restart_enabled),
             restart_requested: AtomicBool::new(false),
             disk_cache: Mutex::new(None),
+            update_cache: Mutex::new(None),
+            update_status: Mutex::new(UpdateStatus {
+                state: "idle".to_owned(),
+                ..Default::default()
+            }),
+            update_running: AtomicBool::new(false),
         }
     }
 
@@ -526,6 +544,47 @@ fn handle_management(
                 false,
             )
         }
+        ("GET", "/api/update/status") => send_json(stream, 200, &update_json(state, false), false),
+        ("GET", "/api/update/check") => {
+            let force = request.target.contains("force=1");
+            match refresh_update_cache(state, force) {
+                Ok(()) => send_json(stream, 200, &update_json(state, true), false),
+                Err(error) => {
+                    set_update_status(state, "error", "", &error);
+                    send_json_error(stream, 502, &error)
+                }
+            }
+        }
+        ("POST", "/api/update/apply") => {
+            let body = match json_body(request) {
+                Ok(body) => body,
+                Err(error) => return send_json_error(stream, 400, &error),
+            };
+            if body.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                return send_json_error(stream, 400, "confirm:true is required");
+            }
+            if state
+                .update_running
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return send_json(
+                    stream,
+                    200,
+                    &serde_json::json!({"ok": true, "started": false, "already_running": true}),
+                    false,
+                );
+            }
+            set_update_status(state, "checking", "", "");
+            let worker = state.clone();
+            thread::spawn(move || run_update(&worker));
+            send_json(
+                stream,
+                202,
+                &serde_json::json!({"ok": true, "started": true}),
+                false,
+            )
+        }
         ("GET", "/api/nightly") => send_json(stream, 200, &nightly_json(state), false),
         ("POST", "/api/nightly/run") => {
             let started = start_nightly(state.clone(), false);
@@ -543,6 +602,114 @@ fn handle_management(
             handle_cache_object(stream, state, request, path)
         }
         _ => send_json_error(stream, 404, "not found"),
+    }
+}
+
+fn set_update_status(state: &AppState, status: &str, message: &str, error: &str) {
+    let mut guard = state
+        .update_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.state = status.to_owned();
+    guard.message = message.to_owned();
+    guard.error = error.to_owned();
+}
+
+fn refresh_update_cache(state: &AppState, force: bool) -> Result<(), String> {
+    {
+        let cache = state.update_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !force {
+            if let Some((at, _)) = cache.as_ref() {
+                if at.elapsed() < Duration::from_secs(3600) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let release = check_latest()?;
+    let mut cache = state.update_cache.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((Instant::now(), release));
+    let mut status = state
+        .update_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    status.checked_at = now();
+    if status.state == "error" {
+        status.state = "idle".to_owned();
+        status.error.clear();
+    }
+    Ok(())
+}
+
+fn update_json(state: &AppState, _checked: bool) -> serde_json::Value {
+    let status = state
+        .update_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let release = state
+        .update_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, release)| release.clone());
+    serde_json::json!({
+        "ok": true,
+        "current_version": current_version(),
+        "check_on_panel_load": state.config().updates.check_on_panel_load,
+        "state": status.state,
+        "message": status.message,
+        "error": status.error,
+        "checked_at": status.checked_at,
+        "running": state.update_running.load(Ordering::Relaxed),
+        "latest": release,
+    })
+}
+
+fn run_update(state: &Arc<AppState>) {
+    let outcome = (|| -> Result<String, String> {
+        refresh_update_cache(state, true)?;
+        let release = state
+            .update_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, release)| release.clone())
+            .ok_or("no release information")?;
+        if !release.update_available {
+            return Err(format!(
+                "already on the latest version ({})",
+                current_version()
+            ));
+        }
+        if !release.assets_ready {
+            return Err(format!(
+                "release {} has no binary/SHA256SUMS assets attached yet; update unavailable",
+                release.tag
+            ));
+        }
+        let target = state.config().binary_path;
+        let progress_state = state.clone();
+        let prev = apply_update(&release, &target, &|step| {
+            set_update_status(&progress_state, "working", step, "");
+        })?;
+        Ok(format!(
+            "installed {} (previous kept at {})",
+            release.version,
+            prev.display()
+        ))
+    })();
+    match outcome {
+        Ok(message) => {
+            set_update_status(state, "restarting", &message, "");
+            state.update_running.store(false, Ordering::Relaxed);
+            // systemd Restart=always relaunches with the new binary.
+            state.request_restart();
+        }
+        Err(error) => {
+            set_update_status(state, "error", "", &error);
+            state.update_running.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -578,6 +745,9 @@ fn settings_json(state: &AppState) -> serde_json::Value {
             "prune_to_quota": config.nightly.prune_to_quota,
             "cleanup_tmp_after_hours": config.nightly.cleanup_tmp_after_hours,
             "cleanup_quarantine_after_days": config.nightly.cleanup_quarantine_after_days,
+        },
+        "updates": {
+            "check_on_panel_load": config.updates.check_on_panel_load,
         },
         "cache_stopped": state.cache_paused(),
     })
@@ -744,6 +914,20 @@ fn handle_settings_update(
                 Some(v) => config.nightly.cleanup_quarantine_after_days = v,
                 None => {
                     return send_json_error(stream, 400, "invalid cleanup_quarantine_after_days")
+                }
+            }
+        }
+    }
+    if let Some(updates) = body.get("updates") {
+        if let Some(value) = updates.get("check_on_panel_load") {
+            match value.as_bool() {
+                Some(v) => config.updates.check_on_panel_load = v,
+                None => {
+                    return send_json_error(
+                        stream,
+                        400,
+                        "updates.check_on_panel_load must be boolean",
+                    )
                 }
             }
         }

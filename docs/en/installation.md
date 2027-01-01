@@ -67,3 +67,20 @@ PC, replace `127.0.0.1` with the VM fixed IP. If health works
 locally but not from the LAN, check the VM firewall and whether the PCs are on
 the same LAN/VLAN.
 Release assets are named `cache-meshy-linux-x86_64` and `cache-meshy-linux-aarch64`, published together with a `SHA256SUMS` file in standard `sha256sum` format (`<sha256>  <filename>` per line). The installer downloads the asset matching the machine architecture from the latest release and refuses it if checksum verification fails.
+
+## Panel self-update and the binary layout
+
+The runnable binary lives at `/var/lib/cache-meshy/bin/cache-meshy`, owned
+by the `cache-meshy` service user, and `/usr/local/bin/cache-meshy` is a
+symlink to it for CLI use. That layout lets the panel replace the binary
+itself: **Check for updates** asks GitHub for the latest release, and
+**Update now** downloads the architecture asset plus `SHA256SUMS`,
+verifies the SHA-256, sanity-runs the new binary (`--version` must match
+the tag), keeps the previous one as `cache-meshy.prev`, swaps atomically,
+and restarts the service. Cache, config and catalog are untouched.
+
+Existing installs need **one last installer rerun** to migrate from the
+old root-owned `/usr/local/bin/cache-meshy` layout; after that, updates
+happen from the panel. A release without the binary/`SHA256SUMS` assets
+attached cannot be installed from the panel (it says so instead of
+breaking); attach the assets to the release first.

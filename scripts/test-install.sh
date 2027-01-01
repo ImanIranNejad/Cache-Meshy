@@ -16,7 +16,11 @@ cp /bin/true "$TMP/cache-meshy"
 export CACHE_MESHY_OS_RELEASE="$TMP/os-release"
 "$ROOT/install.sh" --prefix "$TMP/root" --binary "$TMP/cache-meshy" >/dev/null
 
+test -x "$TMP/root/var/lib/cache-meshy/bin/cache-meshy"
+test -L "$TMP/root/usr/local/bin/cache-meshy"
 test -x "$TMP/root/usr/local/bin/cache-meshy"
+grep -q "ExecStart=$TMP/root/var/lib/cache-meshy/bin/cache-meshy serve" "$TMP/root/etc/systemd/system/cache-meshy.service"
+grep -q '^check_on_panel_load = true$' "$TMP/root/etc/cache-meshy/config.toml"
 test -f "$TMP/root/etc/cache-meshy/config.toml"
 test -f "$TMP/root/etc/cache-meshy/software.toml"
 test -f "$TMP/root/etc/systemd/system/cache-meshy.service"
@@ -35,6 +39,7 @@ grep -q 'keep me' "$TMP/root/var/lib/cache-meshy/cache/objects/keep"
 
 "$ROOT/install.sh" --prefix "$TMP/root" --uninstall >/dev/null
 test ! -e "$TMP/root/usr/local/bin/cache-meshy"
+test ! -e "$TMP/root/var/lib/cache-meshy/bin/cache-meshy"
 test -f "$TMP/root/etc/cache-meshy/config.toml"
 test -f "$TMP/root/var/lib/cache-meshy/cache/objects/keep"
 

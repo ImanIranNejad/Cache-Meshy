@@ -67,6 +67,10 @@ impl Default for NightlyMaintenance {
     }
 }
 
+fn default_binary_path() -> PathBuf {
+    PathBuf::from("/var/lib/cache-meshy/bin/cache-meshy")
+}
+
 fn legacy_setup_completed() -> bool {
     // Configs written before the wizard existed belong to an installed
     // system; never force setup on them. The installer explicitly writes
@@ -85,6 +89,22 @@ impl Default for BackgroundDownloads {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Updates {
+    /// Check GitHub once when the panel loads (cached server-side).
+    /// The manual "Check for updates" button always works.
+    pub check_on_panel_load: bool,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self {
+            check_on_panel_load: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub proxy_listen: SocketAddr,
     pub management_listen: SocketAddr,
@@ -93,6 +113,10 @@ pub struct Config {
     pub catalog_path: PathBuf,
     pub observation_log: PathBuf,
     pub metrics_path: PathBuf,
+    /// Runnable binary the panel self-update replaces. The installer
+    /// places it under the data dir, owned by the service user.
+    #[serde(default = "default_binary_path")]
+    pub binary_path: PathBuf,
     #[serde(default)]
     pub management_token: Option<String>,
     pub microsoft_hosts: Vec<String>,
@@ -106,6 +130,8 @@ pub struct Config {
     pub setup_completed: bool,
     #[serde(default)]
     pub nightly: NightlyMaintenance,
+    #[serde(default)]
+    pub updates: Updates,
 }
 
 impl Default for Config {
@@ -118,6 +144,7 @@ impl Default for Config {
             catalog_path: PathBuf::from("/etc/cache-meshy/software.toml"),
             observation_log: PathBuf::from("/var/log/cache-meshy/observations.jsonl"),
             metrics_path: PathBuf::from("/var/lib/cache-meshy/metrics.json"),
+            binary_path: default_binary_path(),
             management_token: None,
             microsoft_hosts: vec![
                 "*.windowsupdate.com".to_owned(),
@@ -131,6 +158,7 @@ impl Default for Config {
             background_downloads: BackgroundDownloads::default(),
             setup_completed: true,
             nightly: NightlyMaintenance::default(),
+            updates: Updates::default(),
         }
     }
 }

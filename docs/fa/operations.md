@@ -63,3 +63,9 @@ sudo ./install.sh --uninstall --purge  # حذف config و data و log
 - ‏میزبان ناشناخته رد می‌شود: `unknown_host_policy` روی `reject` است؛ برای تشخیص به `passthrough` برگرد.
 - ‏دانلود کش را دور می‌زند: DNS دستی، DNS-over-HTTPS، IPv6، فایل HTTPS یا نبودن مقصد در address-list روتر.
 - ‏دیسک پر می‌شود: `cached_bytes` و quota و log مشاهده را بررسی کن؛ فایل pinned در پاک‌سازی quota رد می‌شود.
+- آپدیت پنل ناموفق بود یا نسخه جدید درست کار نمی‌کند: باینری قبلی در
+  `/var/lib/cache-meshy/bin/cache-meshy.prev` نگه داشته شده است. برای
+  برگشت: `sudo cp /var/lib/cache-meshy/bin/cache-meshy.prev /var/lib/cache-meshy/bin/cache-meshy`
+  و بعد `sudo systemctl restart cache-meshy`. اگر پنل گفت پوشه باینری قابل
+  نوشتن نیست، نصب هنوز چیدمان قدیمی را دارد؛ نصب‌کننده یک‌خطی را یک بار
+  دوباره اجرا کن تا مهاجرت انجام شود.

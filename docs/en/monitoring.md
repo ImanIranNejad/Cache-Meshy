@@ -172,3 +172,14 @@ each PC's future KB/driver payload URLs. Those are still filled by the
 first PC that downloads them; every other PC then gets a HIT. Prefetch is
 only for stable URLs you configure explicitly — the default list is empty.
 The storage section also shows the underlying disk (total, used and free) with a stacked bar highlighting how much of the disk Cache-Meshy itself occupies, split into Microsoft cache, software repository, and quarantine/temp/other app data. If cache and software live on different filesystems, both disks are shown.
+
+## Program update
+
+The update section shows the running version, the latest GitHub release
+with its date and notes, and **Check for updates** / **Update now**
+buttons. Checking happens once when the panel loads (cached for an hour
+server-side; disable with `updates.check_on_panel_load`) and on demand.
+Updating downloads only this repository's release asset for the machine
+architecture, verifies SHA-256 against the release `SHA256SUMS`, and
+restarts into the new version; the previous binary stays as
+`/var/lib/cache-meshy/bin/cache-meshy.prev`.

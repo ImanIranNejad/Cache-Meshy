@@ -4,6 +4,20 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.4.0
+
+### Added
+- Panel self-update: the panel shows the current version, checks GitHub
+  for the latest release (once on panel load, cached, plus a manual
+  button), and installs a newer release with one click — SHA-256
+  verified against the release `SHA256SUMS`, sanity-run before swapping,
+  previous binary kept as `cache-meshy.prev`, then the service restarts.
+- The installer now places the runnable binary at
+  `/var/lib/cache-meshy/bin/cache-meshy` (owned by the service user) and
+  makes `/usr/local/bin/cache-meshy` a symlink to it. One installer
+  rerun migrates an existing install; after that, updates happen from
+  the panel. Release assets must be attached for panel updates to work.
+
 ## 0.3.0
 
 ### Added

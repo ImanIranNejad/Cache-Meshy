@@ -60,6 +60,16 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:start;
   <article class="card"><div class="label" data-i18n="clientSpeed"></div><div class="value speed-value good" id="speedClient">…</div><div class="hint" id="speedClientHint"></div><svg class="spark" id="sparkClient" viewBox="0 0 300 44" preserveAspectRatio="none" aria-hidden="true"></svg></article>
 </section>
 
+<section class="card section" id="updateSection" style="margin-top:0;margin-bottom:12px">
+  <div class="section-head"><h2 data-i18n="updateTitle"></h2>
+    <div class="toolbar">
+      <button id="updateCheckBtn" type="button" data-i18n="checkUpdate"></button>
+      <button id="updateApplyBtn" type="button" class="primary" data-i18n="updateNow" disabled></button>
+    </div>
+  </div>
+  <div id="updateStatus" class="hint"></div>
+</section>
+
 <section class="grid" id="cards"></section>
 
 <section class="two section">
@@ -122,7 +132,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:start;
 const I={
 fa:{dir:'rtl',subtitle:'پنل کنترل و مانیتورینگ کش مایکروسافت و مخزن نرم‌افزار',refresh:'به‌روزرسانی',autoRefresh:'تازه‌سازی خودکار',internetSpeed:'سرعت دانلود از اینترنت (همین لحظه)',clientSpeed:'سرعت سرو به سیستم‌ها (همین لحظه)',speedIdle:'فعلاً انتقالی در جریان نیست',speedWindow:'میانگین چند ثانیه اخیر',lang:'English',themeDark:'روشن',themeLight:'تیره',online:'سرویس فعال است',offline:'ارتباط با سرویس قطع است',paused:'کش موقتاً متوقف است؛ دانلودها مستقیم از اینترنت می‌آیند',inUse:'در حال استفاده',idle:'فعلاً درخواست فعالی نیست',uptime:'مدت روشن بودن',version:'نسخه',last:'آخرین فعالیت',never:'هنوز فعالیتی ثبت نشده',
 startCache:'شروع کش',stopCache:'توقف کش',restartService:'ری‌استارت سرویس',confirmRestart:'سرویس ری‌استارت شود؟ چند ثانیه پنل قطع می‌شود و با systemd خودش برمی‌گردد.',nightly:'نگهداری شبانه',runNow:'اجرای همین حالا',nightlyOff:'غیرفعال',nextRun:'اجرای بعدی',lastRun:'آخرین اجرا',result:'نتیجه',running:'در حال اجرا…',
-settings:'تنظیمات',settingsHint:'حجم‌ها به GiB هستند. وقتی کش پر شود، کم‌استفاده‌ترین فایل‌های بدون سنجاق خودکار حذف می‌شوند (LRU). اعمال، تنظیمات را ذخیره و همان لحظه فعال می‌کند.',apply:'اعمال تنظیمات',applyRestart:'اعمال + ری‌استارت',openWizard:'ویزارد راه‌اندازی',wizardTitle:'راه‌اندازی Cache-Meshy',wizardHint:'حداکثر حجم کش و نگهداری شبانه را انتخاب کن. بعداً هر وقت خواستی از بخش تنظیمات قابل تغییر است.',saveApply:'ذخیره و اعمال',later:'بعداً',
+updateTitle:'به‌روزرسانی برنامه',checkUpdate:'بررسی نسخه جدید',updateNow:'همین حالا آپدیت کن',currentVersion:'نسخه فعلی',latestVersion:'آخرین نسخه',upToDate:'برنامه به‌روز است.',updateAvailable:'نسخه جدید آماده است.',assetsMissing:'فایل‌های این ریلیز هنوز پیوست نشده‌اند؛ آپدیت فعلاً ممکن نیست.',releaseNotes:'توضیحات ریلیز',published:'منتشرشده',checking:'در حال بررسی…',updating:'در حال آپدیت',confirmUpdate:'آپدیت نصب و سرویس ری‌استارت شود؟ کش و تنظیمات حفظ می‌شوند و نسخه قبلی برای برگشت نگه داشته می‌شود.',updateRestarting:'آپدیت نصب شد؛ سرویس در حال ری‌استارت است. چند ثانیه صبر کن، پنل خودش تازه می‌شود.',autoCheck:'بررسی خودکار نسخه جدید هنگام باز شدن پنل',settings:'تنظیمات',settingsHint:'حجم‌ها به GiB هستند. وقتی کش پر شود، کم‌استفاده‌ترین فایل‌های بدون سنجاق خودکار حذف می‌شوند (LRU). اعمال، تنظیمات را ذخیره و همان لحظه فعال می‌کند.',apply:'اعمال تنظیمات',applyRestart:'اعمال + ری‌استارت',openWizard:'ویزارد راه‌اندازی',wizardTitle:'راه‌اندازی Cache-Meshy',wizardHint:'حداکثر حجم کش و نگهداری شبانه را انتخاب کن. بعداً هر وقت خواستی از بخش تنظیمات قابل تغییر است.',saveApply:'ذخیره و اعمال',later:'بعداً',
 totalGb:'حداکثر کل کش (GiB)',microsoftGb:'سقف کش مایکروسافت (GiB)',softwareGb:'سقف مخزن نرم‌افزار (GiB)',unknownPolicy:'میزبان ناشناخته',passthroughPolicy:'عبور مستقیم (پیشنهادی)',rejectPolicy:'رد کردن',tokenNew:'توکن مدیریت جدید (خالی = بدون تغییر)',tokenSet:'توکن تنظیم شده است',clearToken:'حذف توکن',nightlyEnabled:'نگهداری شبانه فعال',nightlyTime:'ساعت اجرا (محلی)',prefetchUrls:'آدرس‌های پیش‌دانلود شبانه، هر خط یکی (فقط HTTP مایکروسافت)',refreshRecent:'بازبینی فایل‌های اخیر',verifyNightly:'بررسی سلامت شبانه',pruneNightly:'هرس LRU شبانه',maxConcurrent:'دانلود پس‌زمینه هم‌زمان',rateMbps:'سقف سرعت پس‌زمینه (MiB/s، صفر = نامحدود)',timeoutSec:'مهلت اتصال بالادست (ثانیه)',settingsSaved:'تنظیمات ذخیره و اعمال شد.',restarting:'در حال ری‌استارت… چند ثانیه صبر کن و پنل را تازه کن.',pause:'توقف کش',resume:'ادامه کش',verifyAll:'بررسی سلامت همه',prune:'پاک‌سازی تا سقف',keepPinned:'نگه‌داشتن سنجاق‌شده‌ها',clearCache:'خالی‌کردن کش',resetStats:'صفرکردن آمار',
 active:'درخواست فعال',hitRate:'نرخ برخورد کش',servedCache:'سرو شده از کش',upstream:'گرفته‌شده از اینترنت',total:'کل درخواست‌ها',candidates:'درخواست قابل کش',stored:'ذخیره‌شده در کش',software:'دانلود نرم‌افزار',localServed:'کل سرو محلی',saved:'صرفه‌جویی تخمینی اینترنت',passthrough:'عبور مستقیم',rejected:'ردشده',errors:'خطا',objects:'فایل',hits:'HIT',misses:'MISS',
 storageIntegrity:'فضا، سلامت و مسیرها',microsoftCache:'کش مایکروسافت',softwareRepo:'مخزن نرم‌افزار',apps:'برنامه',versions:'نسخه',quota:'از سقف',hashed:'دارای SHA-256',legacy:'قدیمی بدون هش',pinned:'سنجاق‌شده',corruptRemoved:'خراب حذف‌شده',verifiedTotal:'بررسی موفق',cachePath:'مسیر کش',objectsPath:'فایل‌های کش',softwarePath:'مخزن نرم‌افزار',metricsPath:'آمار',logPath:'لاگ رویدادها',
@@ -132,7 +142,7 @@ confirmClear:'همه فایل‌های کش مایکروسافت حذف شوند
 done:'انجام شد.',failed:'ناموفق بود',removed:'حذف شد',checked:'بررسی شد',updated:'آخرین به‌روزرسانی پنل',auto:'هر {s} ثانیه تازه می‌شود؛ اسکرول و فیلترها حفظ می‌شوند. شمارنده‌ها بعد از restart هم می‌مانند.',token:'توکن مدیریت Cache-Meshy را وارد کن:',denied:'دسترسی رد شد؛ توکن درست نیست.'},
 en:{dir:'ltr',subtitle:'Microsoft cache and software repository control panel',refresh:'Refresh',autoRefresh:'Auto-refresh',internetSpeed:'Downloading from internet (live)',clientSpeed:'Serving to client PCs (live)',speedIdle:'No transfer in flight right now',speedWindow:'averaged over the last few seconds',lang:'فارسی',themeDark:'Light',themeLight:'Dark',online:'Service is online',offline:'Cannot reach the service',paused:'Caching paused; downloads go straight to the internet',inUse:'In use now',idle:'No active request right now',uptime:'Uptime',version:'Version',last:'Last activity',never:'No activity recorded yet',
 startCache:'Start cache',stopCache:'Stop cache',restartService:'Restart service',confirmRestart:'Restart the service? The panel will drop for a few seconds and systemd will bring it back.',nightly:'Nightly maintenance',runNow:'Run now',nightlyOff:'Disabled',nextRun:'Next run',lastRun:'Last run',result:'Result',running:'Running…',
-settings:'Settings',settingsHint:'Sizes are GiB. When the cache fills, least-recently-used unpinned files are evicted automatically (LRU). Apply saves and activates immediately.',apply:'Apply settings',applyRestart:'Apply + restart',openWizard:'Setup wizard',wizardTitle:'Set up Cache-Meshy',wizardHint:'Choose the maximum cache size and nightly maintenance. You can change everything later in Settings.',saveApply:'Save & apply',later:'Later',
+updateTitle:'Program update',checkUpdate:'Check for updates',updateNow:'Update now',currentVersion:'Current version',latestVersion:'Latest version',upToDate:'The program is up to date.',updateAvailable:'A new version is available.',assetsMissing:'This release has no binary assets attached yet; update is unavailable for now.',releaseNotes:'Release notes',published:'Published',checking:'Checking…',updating:'Updating',confirmUpdate:'Install the update and restart the service? Cache and settings are kept, and the previous version is saved for rollback.',updateRestarting:'Update installed; the service is restarting. Wait a few seconds, the panel will refresh itself.',autoCheck:'Check for a new version when the panel opens',settings:'Settings',settingsHint:'Sizes are GiB. When the cache fills, least-recently-used unpinned files are evicted automatically (LRU). Apply saves and activates immediately.',apply:'Apply settings',applyRestart:'Apply + restart',openWizard:'Setup wizard',wizardTitle:'Set up Cache-Meshy',wizardHint:'Choose the maximum cache size and nightly maintenance. You can change everything later in Settings.',saveApply:'Save & apply',later:'Later',
 totalGb:'Maximum total cache (GiB)',microsoftGb:'Microsoft cache limit (GiB)',softwareGb:'Software repository limit (GiB)',unknownPolicy:'Unknown hosts',passthroughPolicy:'Pass through (recommended)',rejectPolicy:'Reject',tokenNew:'New management token (empty = keep)',tokenSet:'A token is set',clearToken:'Clear token',nightlyEnabled:'Nightly maintenance enabled',nightlyTime:'Run time (local)',prefetchUrls:'Nightly prefetch URLs, one per line (Microsoft HTTP only)',refreshRecent:'Revalidate recent files',verifyNightly:'Nightly integrity verify',pruneNightly:'Nightly LRU prune',maxConcurrent:'Background downloads at once',rateMbps:'Background speed limit (MiB/s, 0 = unlimited)',timeoutSec:'Upstream timeout (seconds)',settingsSaved:'Settings saved and applied.',restarting:'Restarting… wait a few seconds and refresh the panel.',pause:'Pause cache',resume:'Resume cache',verifyAll:'Verify all',prune:'Prune to quota',keepPinned:'Keep pinned',clearCache:'Clear cache',resetStats:'Reset stats',
 active:'Active requests',hitRate:'Cache hit rate',servedCache:'Served from cache',upstream:'Fetched from internet',total:'Total requests',candidates:'Cache candidates',stored:'Stored in cache',software:'Software downloads',localServed:'Total served locally',saved:'Estimated internet saved',passthrough:'Pass-through',rejected:'Rejected',errors:'Errors',objects:'objects',hits:'HIT',misses:'MISS',
 storageIntegrity:'Storage, integrity and paths',microsoftCache:'Microsoft cache',softwareRepo:'Software repository',apps:'apps',versions:'versions',quota:'of quota',hashed:'With SHA-256',legacy:'Legacy without hash',pinned:'Pinned',corruptRemoved:'Corrupt removed',verifiedTotal:'Verified OK',cachePath:'Cache path',objectsPath:'Cache objects',softwarePath:'Software repository',metricsPath:'Metrics',logPath:'Event log',
@@ -246,7 +256,8 @@ if(r.status===401){token=prompt(t().token)||'';if(token){sessionStorage.setItem(
 const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{}
 if(!r.ok)throw new Error(r.status===401?t().denied:(data&&data.error)||text||r.status);
 return data}
-async function load(){if(loading)return;loading=true;try{const [metrics,inventory,settings]=await Promise.all([api('/api/metrics'),api('/api/cache'),api('/api/settings')]);render(metrics);lastInventory=inventory;renderInventory();lastSettings=settings;if(!settingsDirty)populateForms(settings)}catch(e){$('healthDot').className='dot bad';$('healthText').textContent=t().offline;$('healthMeta').textContent=String(e.message||e)}finally{loading=false}}
+async function load(){if(loading)return;loading=true;try{const [metrics,inventory,settings]=await Promise.all([api('/api/metrics'),api('/api/cache'),api('/api/settings')]);render(metrics);lastInventory=inventory;renderInventory();lastSettings=settings;if(!settingsDirty)populateForms(settings);
+if(!updateCheckedOnce){updateCheckedOnce=true;if(!settings.updates||settings.updates.check_on_panel_load!==false)checkUpdate(false);else api('/api/update/status').then(renderUpdate).catch(()=>{})}}catch(e){$('healthDot').className='dot bad';$('healthText').textContent=t().offline;$('healthMeta').textContent=String(e.message||e)}finally{loading=false}}
 async function action(fn,success){if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);
 try{const result=await fn();toast(typeof success==='function'?success(result):(success||t().done));await load()}catch(e){toast(`${t().failed}: ${e.message||e}`,true)}
 finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
@@ -284,6 +295,7 @@ field(prefix,'software',x.softwareGb,'<input id="{id}" type="number" min="1" ste
 field(prefix,'policy',x.unknownPolicy,`<select id="{id}"><option value="passthrough">${esc(x.passthroughPolicy)}</option><option value="reject">${esc(x.rejectPolicy)}</option></select>`),
 field(prefix,'token',x.tokenNew,'<input id="{id}" type="password" autocomplete="new-password">'),
 field(prefix,'clearToken',x.clearToken,'<input id="{id}" type="checkbox">'),
+field(prefix,'autoCheck',x.autoCheck,'<input id="{id}" type="checkbox">'),
 field(prefix,'nightlyEnabled',x.nightlyEnabled,'<input id="{id}" type="checkbox">'),
 field(prefix,'nightlyTime',x.nightlyTime,'<input id="{id}" type="time">'),
 field(prefix,'refreshRecent',x.refreshRecent,'<input id="{id}" type="checkbox">'),
@@ -300,7 +312,8 @@ if(lastSettings)populateForms(lastSettings)}
 function populateForms(s){for(const prefix of ['set','wiz']){const g=id=>$(prefix+'-'+id);if(!g('total'))continue;
 g('total').value=Math.round(s.quotas.total_bytes/GIB);g('microsoft').value=Math.round(s.quotas.microsoft_bytes/GIB);g('software').value=Math.round(s.quotas.software_bytes/GIB);
 g('policy').value=s.unknown_host_policy;g('token').value='';g('token').placeholder=s.management_token_set?t().tokenSet:'';g('clearToken').checked=false;
-g('nightlyEnabled').checked=!!s.nightly.enabled;g('nightlyTime').value=s.nightly.time||'03:00';
+g('autoCheck').checked=!s.updates||s.updates.check_on_panel_load!==false;
+ g('nightlyEnabled').checked=!!s.nightly.enabled;g('nightlyTime').value=s.nightly.time||'03:00';
 g('refreshRecent').checked=!!s.nightly.refresh_recent;g('verifyNightly').checked=!!s.nightly.verify_all;g('pruneNightly').checked=!!s.nightly.prune_to_quota;
 g('maxConcurrent').value=s.background_downloads.max_concurrent;g('rate').value=(s.background_downloads.max_bytes_per_second/(1024*1024)).toFixed(1);
 g('timeout').value=s.upstream_timeout_seconds;g('prefetch').value=(s.nightly.prefetch_urls||[]).join('\n')}}
@@ -309,6 +322,7 @@ const body={setup_completed:setupCompleted,restart:!!restart,
 quotas:{total_bytes:Math.round(Number(g('total').value)*GIB),microsoft_bytes:Math.round(Number(g('microsoft').value)*GIB),software_bytes:Math.round(Number(g('software').value)*GIB)},
 unknown_host_policy:g('policy').value,upstream_timeout_seconds:Number(g('timeout').value),
 background_downloads:{max_concurrent:Number(g('maxConcurrent').value),max_bytes_per_second:Math.round(Number(g('rate').value)*1024*1024)},
+updates:{check_on_panel_load:g('autoCheck').checked},
 nightly:{enabled:g('nightlyEnabled').checked,time:g('nightlyTime').value,refresh_recent:g('refreshRecent').checked,verify_all:g('verifyNightly').checked,prune_to_quota:g('pruneNightly').checked,
 prefetch_urls:g('prefetch').value.split('\n').map(v=>v.trim()).filter(Boolean)}};
 if(g('clearToken').checked)body.clear_management_token=true;
@@ -324,6 +338,35 @@ function renderNightly(n){if(!n)return;const x=t();
 $('nightlyStatus').innerHTML=n.enabled||n.last_finished_at?
 `${esc(x.nextRun)}: <span class="ltr">${esc(n.next_run||'—')}</span> · ${esc(x.lastRun)}: ${esc(n.last_finished_at?when(n.last_finished_at):x.never)} · ${esc(x.result)}: ${esc(n.running?x.running:(n.last_result||'—'))}<br>prefetch ${num(n.prefetch_stored)}/${num(n.prefetch_checked)} · refresh ${num(n.refresh_checked)} · stale ${num(n.refresh_stale_removed)} · verified ${num(n.verified)} · corrupt ${num(n.corrupt_removed)} · pruned ${num(n.pruned_objects)} · errors ${num(n.errors)}`
 :esc(x.nightlyOff)}
+
+
+let updateInfo=null,updateCheckedOnce=false,updatePollTimer=null;
+function renderUpdate(info){updateInfo=info;const x=t();const el=$('updateStatus');const btn=$('updateApplyBtn');
+if(!info){el.textContent=`${x.currentVersion}: …`;btn.disabled=true;return}
+let html=`${esc(x.currentVersion)}: <span class="ltr">v${esc(info.current_version)}</span>`;
+const latest=info.latest;
+if(latest){html+=` · ${esc(x.latestVersion)}: <span class="ltr">v${esc(latest.version)}</span>`;
+if(latest.published_at)html+=` · ${esc(x.published)}: ${esc(when(Date.parse(latest.published_at)/1000))}`;
+html+=` · <a href="${esc(latest.html_url)}" target="_blank" rel="noopener">${esc(x.releaseNotes)}</a>`;
+html+='<br>'+esc(latest.update_available?(latest.assets_ready?x.updateAvailable:x.assetsMissing):x.upToDate);
+if(latest.notes)html+=`<details><summary>${esc(x.releaseNotes)}</summary><pre style="white-space:pre-wrap" dir="ltr">${esc(latest.notes)}</pre></details>`}
+if(info.state==='working'||info.state==='checking')html+='<br>'+esc(x.updating)+'… '+esc(info.message||'');
+if(info.state==='restarting')html+='<br>'+esc(x.updateRestarting);
+if(info.error)html+=`<br><span class="bad">${esc(x.failed)}: ${esc(info.error)}</span>`;
+el.innerHTML=html;
+btn.disabled=!(latest&&latest.update_available&&latest.assets_ready)||info.running}
+async function checkUpdate(force){$('updateCheckBtn').disabled=true;$('updateStatus').textContent=t().checking;
+try{renderUpdate(await api('/api/update/check'+(force?'?force=1':'')))}
+catch(e){toast(`${t().failed}: ${e.message||e}`,true);try{renderUpdate(await api('/api/update/status'))}catch{}}
+finally{$('updateCheckBtn').disabled=false}}
+function pollUpdate(){if(updatePollTimer)clearInterval(updatePollTimer);
+updatePollTimer=setInterval(async()=>{try{const info=await api('/api/update/status');renderUpdate(info);
+if(info.state==='restarting'){clearInterval(updatePollTimer);setTimeout(()=>location.reload(),6000)}
+if(info.state==='error'||(!info.running&&info.state==='idle'))clearInterval(updatePollTimer)}
+catch{/* service restarting; keep polling until reload */}},1500)}
+$('updateCheckBtn').onclick=()=>checkUpdate(true);
+$('updateApplyBtn').onclick=()=>{if(!confirm(t().confirmUpdate))return;
+action(async()=>{const r=await post('/api/update/apply',{confirm:true});pollUpdate();return r},()=>t().updating)};
 
 function scheduleRefresh(){if(refreshTimer)clearInterval(refreshTimer);refreshTimer=null;
 if($('autoRefresh').checked)refreshTimer=setInterval(()=>{if(!document.hidden&&!busy)load()},refreshSeconds*1000)}
