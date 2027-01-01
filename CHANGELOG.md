@@ -1,8 +1,13 @@
 # Changelog
 
-All notable changes to Cache-Meshy are documented here. Versions follow
-[Semantic Versioning](https://semver.org/): features bump the minor version,
-bug fixes bump the patch version.
+All notable changes to Cache-Meshy are documented here.
+
+Versioning is deliberately conservative: small updates and bug fixes
+always bump only the patch number (`0.0.x`), even if that runs to
+`0.6.99` and beyond. The minor number moves only for a real feature or
+a large piece of work. Version `1.0` is reserved for when the app has
+its full set of complementary capabilities working together; that is
+far off, and the version number is not inflated before then.
 
 ## 0.6.0
 

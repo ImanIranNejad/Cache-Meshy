@@ -101,4 +101,13 @@ Not yet implemented or not yet validated:
 - Real Windows Update/driver behavior on the shop router and PCs.
 - Sony/PlayStation caching.
 
+## Versioning
+
+Versioning is deliberately conservative: small updates and bug fixes
+always bump only the patch number (`0.0.x`), even if that runs to
+`0.6.99` and beyond. The minor number moves only for a real feature or
+a large piece of work. Version `1.0` is reserved for when the app has
+its full set of complementary capabilities working together; that is
+far off, and the version number is not inflated before then.
+
 See [architecture and status](docs/en/architecture.md).

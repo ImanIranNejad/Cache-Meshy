@@ -26,6 +26,15 @@ curl -fsSL https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/inst
 Existing config, catalog and data are preserved. The service is restarted and
 health-checked.
 
+### Versioning policy
+
+Versioning is deliberately conservative: small updates and bug fixes
+always bump only the patch number (`0.0.x`), even if that runs to
+`0.6.99` and beyond. The minor number moves only for a real feature or
+a large piece of work. Version `1.0` is reserved for when the app has
+its full set of complementary capabilities working together; that is
+far off, and the version number is not inflated before then.
+
 ## Uninstall and rollback
 
 ```bash
