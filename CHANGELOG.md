@@ -4,6 +4,12 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.1
+
+### Fixed
+- Disk usage bar in the new panel could stretch vertically; it is now
+  fixed at its intended height.
+
 ## 0.5.0
 
 ### Added
