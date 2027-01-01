@@ -89,6 +89,10 @@ Available controls (all on the management listener, all token-protected when
   Cache-Meshy's own CPU/RAM. Data comes from `GET /api/system`,
   read from `/proc` with no extra agent; rates are deltas between
   samples, so the first sample after opening shows `…`.
+- **GitHub link:** the bottom of the sidebar links to the
+  [GitHub project](https://github.com/ImanIranNejad/Cache-Meshy)
+  (source code, releases and issue reports) and opens in a new tab;
+  on mobile it shrinks to an icon in the bottom navigation bar.
 - **Download diagnostic log:** button beside the activity log downloads
   one text file (`cache-meshy-diagnostics-<timestamp>.txt`) with the
   version, effective settings with secrets redacted, the metrics JSON

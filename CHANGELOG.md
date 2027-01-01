@@ -9,6 +9,14 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.6.4
+
+### Added
+- GitHub project link at the bottom of the panel sidebar, with the
+  GitHub logo and a short Persian/English description. It opens the
+  repository in a new tab; on mobile it shrinks to an icon in the
+  bottom navigation bar.
+
 ## 0.6.3
 
 ### Added

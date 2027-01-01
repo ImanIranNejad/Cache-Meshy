@@ -143,6 +143,10 @@ released_at = "2026-01-01"
     assert!(panel.contains("speedClient"), "{panel}");
     assert!(panel.contains("refreshInterval"), "{panel}");
     assert!(panel.contains("X-Cache-Meshy-Request"), "{panel}");
+    assert!(
+        panel.contains("https://github.com/ImanIranNejad/Cache-Meshy"),
+        "panel sidebar links to the GitHub project"
+    );
     for choice in ["1", "2", "5", "10", "30"] {
         assert!(
             panel.contains(&format!("<option value=\"{choice}\"")),

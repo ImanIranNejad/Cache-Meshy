@@ -46,7 +46,9 @@ settings, metrics and the observation-log tail in one text file), a
 searchable cached-files table and cache controls
 (pause/resume, verify, pin, delete, prune, clear) in Persian or English, dark
 or light. Settings also cover the server timezone and an IPv4-only mode
-for shop internet with no IPv6. See [monitoring](docs/en/monitoring.md). Keep port 8080 on a
+for shop internet with no IPv6. The bottom of the sidebar links to
+the [GitHub project](https://github.com/ImanIranNejad/Cache-Meshy)
+(source, releases, issues). See [monitoring](docs/en/monitoring.md). Keep port 8080 on a
 trusted LAN only and set `management_token`.
 
 Config: `/etc/cache-meshy/config.toml`  
