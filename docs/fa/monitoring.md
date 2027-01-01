@@ -75,8 +75,9 @@ curl http://<cache-vm-ip>:8080/status
 - ‏**حذف یک فایل، پاک‌سازی تا سقف، خالی‌کردن کش:** خالی‌کردن در پنل تأیید
   می‌خواهد و در API هم `confirm:true` لازم است.
 - ‏**صفرکردن آمار:** شمارنده‌ها و لاگ فعالیت صفر می‌شوند؛ فایل‌های کش می‌مانند.
+- ‏**دانلود لاگ تشخیصی:** دکمه کنار لاگ فعالیت یک فایل متنی می‌دهد (`cache-meshy-diagnostics-<timestamp>.txt`) شامل نسخه، تنظیمات مؤثر با حذف رمزها، JSON آمار و آخرین ۵۰۰ خط لاگ مشاهده (با `?lines=` تا ۵۰۰۰). همان احراز توکن بقیه APIها را دارد؛ نبودن لاگ داخل همان فایل با پیام واضح می‌آید و اندازه خروجی سقف دارد. برای گزارش مشکل MISS یا ERROR همین فایل را بفرست؛ نیازی به دستور روی سرور نیست.
 
-‏معادل‌های API: ‏`GET /api/cache` و
+‏معادل‌های API: ‏`GET /api/diagnostics/download` و `GET /api/cache` و
 ‏`POST /api/cache/pause|resume|verify-all|prune|clear` و
 ‏`POST /api/cache/<key>/verify|pin` و `DELETE /api/cache/<key>` و
 ‏`POST /api/metrics/reset`. کلید همان کلید ۶۴ کاراکتری هگز فایل است و هر چیز

@@ -111,6 +111,15 @@ impl Default for Updates {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Network {
+    /// Shop internet with no IPv6 at all: upstream connects use IPv4
+    /// addresses only, never attempting AAAA answers. Default off
+    /// preserves the previous IPv4-first-then-IPv6 behaviour.
+    pub ipv4_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -150,6 +159,8 @@ pub struct Config {
     pub nightly: NightlyMaintenance,
     #[serde(default)]
     pub updates: Updates,
+    #[serde(default)]
+    pub network: Network,
 }
 
 impl Default for Config {
@@ -179,6 +190,7 @@ impl Default for Config {
             setup_completed: true,
             nightly: NightlyMaintenance::default(),
             updates: Updates::default(),
+            network: Network::default(),
         }
     }
 }
@@ -466,6 +478,14 @@ mod tests {
             config.timezone = Some(bad.to_owned());
             assert!(config.validate().is_err(), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn ipv4_only_defaults_off_and_parses() {
+        let config: Config = toml::from_str("proxy_listen = \"0.0.0.0:80\"").unwrap();
+        assert!(!config.network.ipv4_only);
+        let config: Config = toml::from_str("[network]\nipv4_only = true\n").unwrap();
+        assert!(config.network.ipv4_only);
     }
 
     #[test]

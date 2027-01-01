@@ -81,8 +81,15 @@ Available controls (all on the management listener, all token-protected when
 - **Delete one, prune to quota, clear cache:** clearing asks for confirmation
   in the panel and requires `confirm:true` in the API.
 - **Reset stats:** zeroes counters and the activity log; cached files stay.
+- **Download diagnostic log:** button beside the activity log downloads
+  one text file (`cache-meshy-diagnostics-<timestamp>.txt`) with the
+  version, effective settings with secrets redacted, the metrics JSON
+  and the last 500 observation-log lines (`?lines=` up to 5000).
+  Same token auth as the other APIs; a missing log becomes a clear
+  section inside the file, and the bundle is size-capped. This is the
+  file to send when reporting a MISS/ERROR problem — no shell needed.
 
-API equivalents: `GET /api/cache`, `POST /api/cache/pause|resume|verify-all|prune|clear`,
+API equivalents: `GET /api/diagnostics/download`, `GET /api/cache`, `POST /api/cache/pause|resume|verify-all|prune|clear`,
 `POST /api/cache/<key>/verify|pin`, `DELETE /api/cache/<key>`,
 `POST /api/metrics/reset`. Keys are the 64-character hex object keys shown in
 the inventory; anything else is rejected.

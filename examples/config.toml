@@ -60,6 +60,12 @@ max_concurrent = 2
 # 0 means no application-level limit. Router QoS remains authoritative.
 max_bytes_per_second = 0
 
+# Shop internet with no IPv6 at all? Set true so upstream connects
+# use IPv4 addresses only and never attempt AAAA answers.
+# Also settable in the panel settings / setup wizard.
+[network]
+ipv4_only = false
+
 # IANA timezone for the nightly schedule and panel timestamps.
 # Omit (or leave unset in the panel) for the server's system local time.
 # timezone = "Asia/Tehran"

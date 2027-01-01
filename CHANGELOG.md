@@ -4,6 +4,25 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.6.0
+
+### Added
+- Diagnostic log download: a panel button beside the activity log and
+  `GET /api/diagnostics/download` (same management-token auth) return
+  one bounded text file with the version, effective settings with
+  secrets redacted, metrics and the last 500 observation-log lines
+  (`?lines=` up to 5000). A missing log is a clear section inside the
+  file, and the token value never appears in the output.
+- IPv4-only mode (`[network] ipv4_only`, panel settings and setup
+  wizard toggle, default off): for shop internet with no IPv6,
+  upstream connects use IPv4 addresses only and never attempt AAAA
+  answers.
+
+### Documentation
+- README and EN/FA docs updated for the diagnostic download, IPv4-only
+  mode, and recent behaviour (download-shard cache keys, validator and
+  freshness handling, miss reasons, upstream error detail, CSRF gate).
+
 ## 0.5.9
 
 ### Fixed

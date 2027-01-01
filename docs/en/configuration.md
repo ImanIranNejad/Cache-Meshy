@@ -55,6 +55,12 @@ the public internet.
   setup wizard, applied without a restart. Omit it (the default, and
   what older configs get) to keep the server's system local time.
   Invalid names are rejected when saving.
+- `[network] ipv4_only`: default `false` (upstream connects try IPv4
+  first, then IPv6). Set `true` — or the panel/settings and wizard
+  toggle "IPv4 only" — when the shop internet has no IPv6 at all:
+  upstream connects then use IPv4 addresses only and never attempt
+  AAAA answers, so no unreachable-IPv6 timeouts or masked errors.
+  Applied without a restart.
 - `[nightly]`: `enabled`, `time` (`HH:MM` in `timezone`), explicit allowlisted
   Microsoft HTTP `prefetch_urls` (empty by default), `refresh_recent` +
   `refresh_limit`, `verify_all`, `prune_to_quota`,

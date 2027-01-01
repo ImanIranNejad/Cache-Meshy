@@ -41,9 +41,12 @@ curl http://127.0.0.1:8080/api/metrics
 
 Control panel: `http://<cache-vm-ip>:8080/` — live use, HIT/MISS, bytes
 cached/served/fetched, storage and integrity status, top hosts, a scrollable
-activity log, a searchable cached-files table and cache controls
+activity log with a one-click diagnostic-log download (version, redacted
+settings, metrics and the observation-log tail in one text file), a
+searchable cached-files table and cache controls
 (pause/resume, verify, pin, delete, prune, clear) in Persian or English, dark
-or light. See [monitoring](docs/en/monitoring.md). Keep port 8080 on a
+or light. Settings also cover the server timezone and an IPv4-only mode
+for shop internet with no IPv6. See [monitoring](docs/en/monitoring.md). Keep port 8080 on a
 trusted LAN only and set `management_token`.
 
 Config: `/etc/cache-meshy/config.toml`  
@@ -76,7 +79,14 @@ Implemented and tested locally:
   from host variants with signed queries key to one canonical object.
 - Simultaneous fill coalescing per object/range: one upstream fill,
   followers wait and then read from cache.
-- Observation JSONL logs with signed-query redaction.
+- Observation JSONL logs with signed-query redaction, miss reasons and
+  upstream error detail; one-click diagnostic bundle download from the
+  panel (`GET /api/diagnostics/download`, token-protected, secrets
+  redacted, bounded size).
+- Windows Update download shards share one cache key per path, validator
+  changes no longer wipe partial coverage, stale objects revalidate
+  instead of redownloading, and upstream connects try IPv4 first
+  (IPv4-only mode available for networks without IPv6).
 - Software catalog schema, SHA-256/size verification, current+previous
   retention logic and LAN file serving.
 - Embedded FA/EN dark/light control/monitoring panel, durable metrics API,

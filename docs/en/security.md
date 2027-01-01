@@ -25,3 +25,10 @@
   checks fail.
 - Keep the VM and router updated. A cache that serves installers is part of
   the shop supply chain and must be treated that way.
+
+The diagnostic-log download (`GET /api/diagnostics/download`) needs the
+same management token, redacts secrets from the settings it contains,
+reads only the configured observation-log path and caps its output size.
+State-changing management requests additionally require a custom header
+and JSON body, and a matching Origin when present, so a random website
+open on a LAN PC cannot drive the panel.

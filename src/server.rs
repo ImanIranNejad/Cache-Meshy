@@ -967,6 +967,33 @@ fn handle_management(
             )
         }
         ("GET", "/api/nightly") => send_json(stream, 200, &nightly_json(state), false),
+        ("GET", "/api/diagnostics/download") => {
+            let query = request.target.split('?').nth(1).unwrap_or("");
+            let lines = crate::diagnostics::parse_lines(query);
+            let generated = now();
+            let bundle = crate::diagnostics::build_bundle(
+                &state.config(),
+                &metrics_json(state),
+                generated,
+                lines,
+            );
+            let disposition =
+                format!("attachment; filename=\"cache-meshy-diagnostics-{generated}.txt\"");
+            send_bytes(
+                stream,
+                200,
+                "OK",
+                bundle.as_bytes(),
+                &[
+                    ("Content-Type", "text/plain; charset=utf-8"),
+                    ("Content-Disposition", disposition.as_str()),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                false,
+            )
+            .map(|_| ())
+        }
         ("POST", "/api/nightly/run") => {
             let started = start_nightly(state.clone(), None);
             send_json(
@@ -1248,6 +1275,7 @@ fn settings_json(state: &AppState) -> serde_json::Value {
         },
         "management_token_set": config.management_token.is_some(),
         "timezone": config.timezone,
+        "network": { "ipv4_only": config.network.ipv4_only },
         "upstream_timeout_seconds": config.upstream_timeout_seconds,
         "microsoft_hosts": pending_hosts.clone().unwrap_or_else(|| config.microsoft_hosts.clone()),
         "microsoft_hosts_pending_restart": pending_hosts.is_some(),
@@ -1488,6 +1516,12 @@ fn handle_settings_update(
                 400,
                 "timezone must be an IANA name like Asia/Tehran, or empty for system local time",
             ),
+        }
+    }
+    if let Some(network) = body.get("network") {
+        match network.get("ipv4_only").and_then(|v| v.as_bool()) {
+            Some(v) => config.network.ipv4_only = v,
+            None => return send_json_error(stream, 400, "network.ipv4_only must be boolean"),
         }
     }
     // Fields the panel does not edit today: if a client sends different
@@ -1847,10 +1881,17 @@ fn connect_upstream(
         }
     }
     addresses.retain(|address| !is_self_address(address, config, own_addr));
+    if config.network.ipv4_only {
+        addresses.retain(|address| address.is_ipv4());
+    }
     addresses.sort_by_key(|address| address.is_ipv6());
     addresses.dedup();
     if addresses.is_empty() {
-        return Err(invalid("upstream host did not resolve"));
+        return Err(invalid(if config.network.ipv4_only {
+            "upstream host has no IPv4 address (ipv4_only is on)"
+        } else {
+            "upstream host did not resolve"
+        }));
     }
     let per_address = timeout.min(Duration::from_secs(5));
     let mut failures = Vec::new();
@@ -3895,6 +3936,34 @@ mod tests {
                 .collect(),
             body: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ipv4_only_never_attempts_ipv6_upstream() {
+        let listener = TcpListener::bind("[::1]:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = Config {
+            upstream_port: port,
+            upstream_connect_host: Some("::1".to_owned()),
+            ..Config::default()
+        };
+        config.network.ipv4_only = true;
+        let error = connect_upstream(
+            &config,
+            "download.windowsupdate.com",
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no IPv4"), "{error}");
+        config.network.ipv4_only = false;
+        assert!(connect_upstream(
+            &config,
+            "download.windowsupdate.com",
+            None,
+            Duration::from_secs(2),
+        )
+        .is_ok());
     }
 
     #[test]

@@ -250,6 +250,30 @@ fn management_token_protects_apis_but_not_panel_page_or_health() {
     );
     assert!(allowed.contains("200 OK"), "{allowed}");
     assert!(allowed.contains("\"service\":\"cache-meshy\""), "{allowed}");
+    // Diagnostics download: same token auth, attachment, all sections,
+    // and the token value itself never inside the file.
+    let denied_diag = request(
+        address,
+        "GET /api/diagnostics/download HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(denied_diag.contains("401 Unauthorized"), "{denied_diag}");
+    let diag = request(
+        address,
+        "GET /api/diagnostics/download?lines=10 HTTP/1.1\r\nHost: localhost\r\nX-Cache-Meshy-Token: test-token\r\n\r\n",
+    );
+    assert!(diag.contains("200 OK"), "{diag}");
+    assert!(diag.contains("Content-Disposition: attachment"), "{diag}");
+    assert!(diag.contains("cache-meshy-diagnostics-"), "{diag}");
+    assert!(
+        diag.contains("== Effective settings (secrets redacted) =="),
+        "{diag}"
+    );
+    assert!(diag.contains("== Metrics =="), "{diag}");
+    assert!(
+        diag.contains("== Observation log (last 10 lines) =="),
+        "{diag}"
+    );
+    assert!(!diag.contains("test-token"), "token leaked: {diag}");
     let _ = fs::remove_dir_all(root);
 }
 

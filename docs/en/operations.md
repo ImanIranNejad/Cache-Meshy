@@ -98,3 +98,9 @@ be rebuilt and does not need backup.
   If the panel says the binary directory is not writable, the install
   still uses the old layout; rerun the one-line installer once to
   migrate.
+- Repeated MISS or ERROR in the activity log: use the panel's
+  **Download diagnostic log** button (activity view) and send that one
+  file; it carries the version, redacted settings, metrics, miss
+  reasons and the observation-log tail with upstream error detail.
+  `ERROR-PARTIAL` means the client connection broke after headers were
+  sent; the bytes already delivered are what the log records.
