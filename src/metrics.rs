@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -87,6 +89,26 @@ pub struct Counters {
     pub passthrough_requests: u64,
     pub rejected_requests: u64,
     pub error_requests: u64,
+    /// Upstream answered 4xx/5xx: not a cache MISS, so it stays out of
+    /// the hit-rate denominator. Its body bytes still count as fetched.
+    #[serde(default)]
+    pub upstream_error_requests: u64,
+    /// HEAD requests: they transfer no body and must not count as
+    /// MISS/pass-through downloads.
+    #[serde(default)]
+    pub head_requests: u64,
+    /// 416 range errors answered from the cache/software store: not a
+    /// HIT/download, and the error body is not cache bytes.
+    #[serde(default)]
+    pub range_error_requests: u64,
+    #[serde(default)]
+    pub software_head_requests: u64,
+    /// Nightly prefetch downloads (no client PC involved). Their bytes
+    /// are included in `bytes_from_upstream`.
+    #[serde(default)]
+    pub prefetch_requests: u64,
+    #[serde(default)]
+    pub prefetch_bytes_from_upstream: u64,
     pub software_downloads: u64,
     pub software_errors: u64,
     pub bytes_from_cache: u64,
@@ -156,6 +178,14 @@ impl Metrics {
         }
     }
 
+    pub fn active_proxy_count(&self) -> u64 {
+        self.active_proxy.load(Ordering::Relaxed)
+    }
+
+    pub fn active_management_count(&self) -> u64 {
+        self.active_management.load(Ordering::Relaxed)
+    }
+
     pub fn active_management(&self) -> ActiveGuard<'_> {
         self.active_management.fetch_add(1, Ordering::Relaxed);
         ActiveGuard {
@@ -186,10 +216,23 @@ impl Metrics {
             client_bytes: self.live_client_bytes.load(Ordering::Relaxed),
         };
         let mut samples = self.live_samples.lock().unwrap_or_else(|e| e.into_inner());
-        match samples.back_mut() {
-            // Refresh the newest sample in place when polls come faster
-            // than the minimum gap, so its counters stay current.
-            Some(last) if now - last.at < LIVE_SAMPLE_MIN_GAP_SECONDS => *last = sample,
+        // First poll after a long idle gap (panel closed, service just
+        // started): the old baseline would dilute the rate over the
+        // whole idle period. Re-seed at now and report zero until a
+        // second sample inside the window exists.
+        if samples
+            .back()
+            .is_some_and(|last| now - last.at > LIVE_RATE_WINDOW_SECONDS)
+        {
+            samples.clear();
+            samples.push_back(sample);
+            return LiveRates::default();
+        }
+        match samples.back() {
+            // Polls faster than the minimum gap do not move the newest
+            // sample's timestamp forward (that would shrink the window
+            // and inflate the rate); they just read the current rate.
+            Some(last) if now - last.at < LIVE_SAMPLE_MIN_GAP_SECONDS => {}
             _ => samples.push_back(sample),
         }
         // Drop samples older than the window, but keep the newest of those
@@ -233,10 +276,17 @@ impl Metrics {
             }
             "REJECTED" => counters.rejected_requests += 1,
             "ERROR" | "ERROR-PARTIAL" => counters.error_requests += 1,
+            "UPSTREAM-ERROR" => {
+                counters.upstream_error_requests += 1;
+                counters.bytes_from_upstream += event.bytes_sent;
+            }
+            "HEAD" => counters.head_requests += 1,
+            "RANGE-ERROR" => counters.range_error_requests += 1,
             "SOFTWARE" => {
                 counters.software_downloads += 1;
                 counters.software_bytes_served += event.bytes_sent;
             }
+            "SOFTWARE-HEAD" => counters.software_head_requests += 1,
             "SOFTWARE-ERROR" => counters.software_errors += 1,
             _ => {}
         }
@@ -265,6 +315,9 @@ impl Metrics {
                     }
                     host.bytes_from_upstream += event.bytes_sent;
                 }
+                "UPSTREAM-ERROR" => {
+                    host.bytes_from_upstream += event.bytes_sent;
+                }
                 _ => {}
             }
         }
@@ -272,6 +325,32 @@ impl Metrics {
         if counters.recent_events.len() > MAX_RECENT_EVENTS {
             let excess = counters.recent_events.len() - MAX_RECENT_EVENTS;
             counters.recent_events.drain(..excess);
+        }
+        if let Err(error) = self.persist(&counters) {
+            eprintln!("cannot persist metrics: {error}");
+        }
+    }
+
+    /// Account a nightly prefetch download. It is not a client
+    /// request, so `total_requests` and the recent-events log are left
+    /// alone, but the internet bytes it fetched are real and belong in
+    /// `bytes_from_upstream` (and the host totals).
+    pub fn record_prefetch(&self, host: &str, bytes_from_upstream: u64, upstream_error: bool) {
+        let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        counters.prefetch_requests += 1;
+        counters.prefetch_bytes_from_upstream += bytes_from_upstream;
+        counters.bytes_from_upstream += bytes_from_upstream;
+        if upstream_error {
+            counters.upstream_error_requests += 1;
+        }
+        let at = now();
+        counters.last_activity_at = at;
+        if !host.is_empty()
+            && (counters.hosts.len() < MAX_HOSTS || counters.hosts.contains_key(host))
+        {
+            let entry = counters.hosts.entry(host.to_owned()).or_default();
+            entry.bytes_from_upstream += bytes_from_upstream;
+            entry.last_seen_at = at;
         }
         if let Err(error) = self.persist(&counters) {
             eprintln!("cannot persist metrics: {error}");
@@ -323,13 +402,26 @@ impl Metrics {
                 fs::create_dir_all(parent)?;
             }
         }
+        // Unique per call: concurrent persists (proxy events, nightly
+        // integrity counts, resets) must never share a temp file.
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp = self
             .path
-            .with_extension(format!("json.tmp-{}", std::process::id()));
-        let mut file = File::create(&temp)?;
-        file.write_all(&serde_json::to_vec_pretty(counters).map_err(io::Error::other)?)?;
-        file.sync_all()?;
-        fs::rename(temp, &self.path)
+            .with_extension(format!("json.tmp-{}-{n}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let written = (|| -> io::Result<()> {
+            file.write_all(&serde_json::to_vec_pretty(counters).map_err(io::Error::other)?)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &self.path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -491,6 +583,49 @@ mod tests {
         ]);
         assert_eq!(compute_live_rates(&short).internet_download_bps, 0.0);
         assert_eq!(compute_live_rates(&VecDeque::new()).client_serve_bps, 0.0);
+    }
+
+    #[test]
+    fn head_range_and_upstream_errors_do_not_pollute_hit_rate() {
+        let root = std::env::temp_dir().join(format!("cache-meshy-class-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let metrics = Metrics::load(root.join("metrics.json"));
+        metrics.record(event("HIT", 100), true);
+        metrics.record(event("HEAD", 0), true);
+        metrics.record(event("RANGE-ERROR", 22), true);
+        metrics.record(event("UPSTREAM-ERROR", 30), true);
+        metrics.record(event("SOFTWARE-HEAD", 0), false);
+        metrics.record_prefetch("dl.delivery.mp.microsoft.com", 500, false);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.counters.cache_hits, 1);
+        assert_eq!(snapshot.counters.cache_misses, 0);
+        assert_eq!(snapshot.hit_rate_percent, 100.0);
+        assert_eq!(snapshot.counters.bytes_from_cache, 100);
+        assert_eq!(snapshot.counters.head_requests, 1);
+        assert_eq!(snapshot.counters.range_error_requests, 1);
+        assert_eq!(snapshot.counters.upstream_error_requests, 1);
+        assert_eq!(snapshot.counters.software_head_requests, 1);
+        assert_eq!(snapshot.counters.software_downloads, 0);
+        // Prefetch bytes are internet bytes, but not a client request.
+        assert_eq!(snapshot.counters.bytes_from_upstream, 530);
+        assert_eq!(snapshot.counters.prefetch_bytes_from_upstream, 500);
+        assert_eq!(snapshot.counters.total_requests, 5);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn live_rate_reseeds_after_idle_instead_of_diluting() {
+        let root = std::env::temp_dir().join(format!("cache-meshy-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut metrics = Metrics::load(root.join("metrics.json"));
+        metrics.add_live_internet_bytes(1_000_000);
+        // Simulate the panel polling again an hour after start: the
+        // session total must not be spread over that hour.
+        metrics.started = Instant::now() - std::time::Duration::from_secs(3600);
+        let rates = metrics.live_rates();
+        assert_eq!(rates.internet_download_bps, 0.0);
+        assert_eq!(rates.window_seconds, 0.0);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -12,7 +12,20 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique temp suffix: pid alone collides when two update checks (or
+/// a check and an apply) run in the same process.
+fn unique_suffix() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 pub const REPO: &str = "ImanIranNejad/Cache-Meshy";
 pub const LATEST_RELEASE_API: &str =
@@ -24,16 +37,27 @@ const MAX_API_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u64, pub u64, pub u64);
 
+/// Exact `MAJOR.MINOR.PATCH` (optional leading `v`): digits only, no
+/// sign, no leading zeros, no suffix. A prefix match is never enough
+/// when deciding whether a binary is the expected release.
 pub fn parse_version(value: &str) -> Option<Version> {
     let value = value.trim().strip_prefix('v').unwrap_or(value.trim());
     let mut parts = value.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
+    let mut numbers = [0_u64; 3];
+    for slot in &mut numbers {
+        let part = parts.next()?;
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
     if parts.next().is_some() {
         return None;
     }
-    Some(Version(major, minor, patch))
+    Some(Version(numbers[0], numbers[1], numbers[2]))
 }
 
 pub fn current_version() -> &'static str {
@@ -149,6 +173,12 @@ fn curl_download(url: &str, dest: &Path, max_bytes: u64, timeout: Duration) -> R
             "2",
             "--connect-timeout",
             "10",
+            // Stall timeout: a download crawling under 1 KiB/s for a
+            // minute is aborted instead of hanging to --max-time.
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "60",
             "--max-time",
             &timeout.as_secs().to_string(),
             "--max-filesize",
@@ -178,8 +208,7 @@ fn curl_download(url: &str, dest: &Path, max_bytes: u64, timeout: Duration) -> R
 }
 
 pub fn check_latest() -> Result<ReleaseInfo, String> {
-    let temp =
-        std::env::temp_dir().join(format!("cache-meshy-release-{}.json", std::process::id()));
+    let temp = std::env::temp_dir().join(format!("cache-meshy-release-{}.json", unique_suffix()));
     let result = (|| {
         curl_download(
             LATEST_RELEASE_API,
@@ -246,7 +275,10 @@ pub fn verify_binary_version(path: &Path, expected_version: &str) -> Result<(), 
         .output()
         .map_err(|e| format!("downloaded binary does not run: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || !stdout.contains(expected_version) {
+    // Exact match, not a substring/prefix: "cache-meshy 0.5.60" must
+    // not pass as 0.5.6, and extra output is not this program.
+    let expected = format!("cache-meshy {expected_version}");
+    if !output.status.success() || stdout.trim() != expected {
         return Err(format!(
             "downloaded binary reports unexpected version: {}",
             stdout.trim().chars().take(120).collect::<String>()
@@ -264,25 +296,130 @@ pub fn install_downloaded(downloaded: &Path, target: &Path) -> Result<PathBuf, S
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let prev = target.with_extension("prev");
     if target.exists() {
-        fs::copy(target, &prev).map_err(|e| format!("cannot back up current binary: {e}"))?;
-        make_executable(&prev)?;
+        // Stage the backup and rename it into place, fsynced, so a
+        // crash mid-copy can never leave a truncated .prev that a
+        // later rollback would install.
+        let prev_staged = dir.join(format!(".cache-meshy-prev-{}", unique_suffix()));
+        let backup = (|| -> Result<(), String> {
+            fs::copy(target, &prev_staged)
+                .map_err(|e| format!("cannot back up current binary: {e}"))?;
+            make_executable(&prev_staged)?;
+            File::open(&prev_staged)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| e.to_string())?;
+            fs::rename(&prev_staged, &prev).map_err(|e| e.to_string())
+        })();
+        if backup.is_err() {
+            let _ = fs::remove_file(&prev_staged);
+        }
+        backup?;
     }
     // Stage inside the target directory so the final rename is atomic
     // on the same filesystem; a running binary can be replaced this way.
-    let staged = dir.join(format!(".cache-meshy-update-{}", std::process::id()));
+    let staged = dir.join(format!(".cache-meshy-update-{}", unique_suffix()));
     let staged_result = (|| -> Result<(), String> {
         fs::copy(downloaded, &staged).map_err(|e| e.to_string())?;
         make_executable(&staged)?;
         File::open(&staged)
             .and_then(|f| f.sync_all())
             .map_err(|e| e.to_string())?;
-        fs::rename(&staged, target).map_err(|e| e.to_string())
+        fs::rename(&staged, target).map_err(|e| e.to_string())?;
+        // Fsync the directory so both renames survive a crash.
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())
     })();
     if staged_result.is_err() {
         let _ = fs::remove_file(&staged);
     }
     staged_result?;
     Ok(prev)
+}
+
+/// The update must replace the binary this process is actually
+/// running. A `binary_path` pointing somewhere else (stale config,
+/// old layout) would leave the service running the old code while
+/// reporting success, or overwrite an unrelated file.
+pub fn verify_target_is_running(target: &Path) -> Result<(), String> {
+    let running =
+        std::env::current_exe().map_err(|e| format!("cannot locate the running binary: {e}"))?;
+    verify_target_matches(target, &running)
+}
+
+fn verify_target_matches(target: &Path, running: &Path) -> Result<(), String> {
+    let target_canonical = fs::canonicalize(target).map_err(|e| {
+        format!(
+            "update target {} does not exist ({e}); run the installer once to set up the panel-updatable layout",
+            target.display()
+        )
+    })?;
+    let running_canonical = fs::canonicalize(running).unwrap_or_else(|_| running.to_path_buf());
+    if target_canonical != running_canonical {
+        return Err(format!(
+            "configured binary_path {} is not the running binary {}; refusing to update a different file. Fix binary_path or rerun the installer.",
+            target.display(),
+            running.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Marker written next to the binary before the post-update restart.
+/// The new version clears it once it has bound its listeners and
+/// answered its own health check; if it starts but cannot serve, it
+/// restores `.prev` and exits so systemd relaunches the old version.
+/// A binary that crashes before it can run this check cannot roll
+/// itself back; the manual `.prev` rollback in the docs covers that.
+pub fn pending_marker_path(target: &Path) -> PathBuf {
+    target.with_extension("update-pending")
+}
+
+pub fn write_pending_marker(target: &Path, version: &str) -> Result<(), String> {
+    let marker = pending_marker_path(target);
+    let mut file = File::create(&marker).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    file.write_all(version.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| e.to_string())
+}
+
+pub fn read_pending_marker(target: &Path) -> Option<String> {
+    fs::read_to_string(pending_marker_path(target))
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+pub fn clear_pending_marker(target: &Path) {
+    let _ = fs::remove_file(pending_marker_path(target));
+}
+
+/// Restore `<name>.prev` over `target` atomically (rename, never a
+/// copy over a running binary, which would hit ETXTBSY).
+pub fn restore_prev(target: &Path) -> Result<(), String> {
+    let prev = target.with_extension("prev");
+    if !prev.exists() {
+        return Err(format!("no previous binary at {}", prev.display()));
+    }
+    let dir = target
+        .parent()
+        .ok_or("update binary path has no parent directory")?;
+    let staged = dir.join(format!(".cache-meshy-rollback-{}", unique_suffix()));
+    let result = (|| -> Result<(), String> {
+        fs::copy(&prev, &staged).map_err(|e| e.to_string())?;
+        make_executable(&staged)?;
+        File::open(&staged)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+        fs::rename(&staged, target).map_err(|e| e.to_string())?;
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
 }
 
 /// Download, verify and install the release binary over `target`.
@@ -304,12 +441,13 @@ pub fn apply_update(
         .sums_url
         .clone()
         .ok_or("release has no SHA256SUMS asset attached yet")?;
+    verify_target_is_running(target)?;
     let dir = target
         .parent()
         .ok_or("update binary path has no parent directory")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Probe writability early with a clear migration message.
-    let probe = dir.join(format!(".cache-meshy-write-test-{}", std::process::id()));
+    let probe = dir.join(format!(".cache-meshy-write-test-{}", unique_suffix()));
     File::create(&probe).map_err(|e| {
         format!(
             "cannot write to {} ({e}). Run the one-line installer once to migrate to the panel-updatable layout.",
@@ -318,8 +456,8 @@ pub fn apply_update(
     })?;
     let _ = fs::remove_file(&probe);
 
-    let sums_path = dir.join(format!(".SHA256SUMS-{}", std::process::id()));
-    let binary_path = dir.join(format!(".cache-meshy-download-{}", std::process::id()));
+    let sums_path = dir.join(format!(".SHA256SUMS-{}", unique_suffix()));
+    let binary_path = dir.join(format!(".cache-meshy-download-{}", unique_suffix()));
     let result = (|| -> Result<PathBuf, String> {
         progress("downloading-checksums");
         curl_download(
@@ -345,7 +483,11 @@ pub fn apply_update(
         }
         verify_binary_version(&binary_path, &release.version)?;
         progress("installing");
-        install_downloaded(&binary_path, target)
+        let prev = install_downloaded(&binary_path, target)?;
+        // Arm the post-restart health check / auto-rollback before
+        // the caller restarts the process into the new binary.
+        write_pending_marker(target, &release.version)?;
+        Ok(prev)
     })();
     let _ = fs::remove_file(&sums_path);
     let _ = fs::remove_file(&binary_path);
@@ -373,6 +515,11 @@ mod tests {
         assert!(parse_version("0.10.0") > parse_version("0.9.9"));
         assert_eq!(parse_version("v1.2"), None);
         assert_eq!(parse_version("latest"), None);
+        // Exact form only: no suffix, sign, or leading zeros.
+        assert_eq!(parse_version("0.5.6-rc1"), None);
+        assert_eq!(parse_version("0.05.6"), None);
+        assert_eq!(parse_version("+0.5.6"), None);
+        assert_eq!(parse_version("0.5.6.1"), None);
     }
 
     #[test]
@@ -415,6 +562,43 @@ mod tests {
             Some(hash.as_str())
         );
         assert_eq!(expected_sha256(&sums, "other"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_binary_version_is_exact_not_prefix() {
+        let dir = std::env::temp_dir().join(format!("cache-meshy-ver-{}", unique_suffix()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("cache-meshy");
+        fs::write(&script, "#!/bin/sh\necho 'cache-meshy 0.5.60'\n").unwrap();
+        // 0.5.60 contains "0.5.6" as a prefix but is a different version.
+        assert!(verify_binary_version(&script, "0.5.6").is_err());
+        assert!(verify_binary_version(&script, "0.5.60").is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn target_must_be_the_running_binary() {
+        let dir = std::env::temp_dir().join(format!("cache-meshy-target-{}", unique_suffix()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let running = dir.join("cache-meshy");
+        let other = dir.join("other");
+        fs::write(&running, b"x").unwrap();
+        fs::write(&other, b"x").unwrap();
+        assert!(verify_target_matches(&running, &running).is_ok());
+        assert!(verify_target_matches(&other, &running).is_err());
+        assert!(verify_target_matches(&dir.join("missing"), &running).is_err());
+        // Pending marker + rollback round-trip.
+        fs::write(dir.join("cache-meshy.prev"), b"old").unwrap();
+        write_pending_marker(&running, "0.5.6").unwrap();
+        assert_eq!(read_pending_marker(&running).as_deref(), Some("0.5.6"));
+        restore_prev(&running).unwrap();
+        assert_eq!(fs::read(&running).unwrap(), b"old");
+        clear_pending_marker(&running);
+        assert_eq!(read_pending_marker(&running), None);
         fs::remove_dir_all(dir).unwrap();
     }
 

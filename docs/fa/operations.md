@@ -47,10 +47,18 @@ sudo ./install.sh --uninstall --purge  # حذف config و data و log
 /etc/cache-meshy/software.toml
 /var/lib/cache-meshy/software/
 /var/lib/cache-meshy/metrics.json
+/var/lib/cache-meshy/service-state.json
+/var/lib/cache-meshy/bin/cache-meshy
+/var/lib/cache-meshy/bin/cache-meshy.prev
+/var/log/cache-meshy/observations.jsonl
 ```
 
-‏کش فایل‌های مایکروسافت در `/var/lib/cache-meshy/cache/` دوباره ساخته
-‏می‌شود و پشتیبان لازم ندارد. log مشاهده در فاز صفر ارزش نگه‌داشتن دارد.
+‏فایل `service-state.json` وضعیت توقف و نگهداری شبانه را نگه می‌دارد و دو
+‏باینری بالا نسخه دقیق در حال اجرا را برمی‌گردانند (کپی CLI در
+‏`/usr/local/bin/cache-meshy` با installer تازه می‌شود و پشتیبان جدا لازم
+‏ندارد). کش فایل‌های مایکروسافت در `/var/lib/cache-meshy/cache/` (از جمله
+‏`quarantine/`) دوباره ساخته می‌شود و پشتیبان لازم ندارد. اگر در config
+‏مسیر سفارشی داری، همان مسیرهای سفارشی را پشتیبان بگیر.
 
 ## ‏عیب‌یابی
 
@@ -64,8 +72,20 @@ sudo ./install.sh --uninstall --purge  # حذف config و data و log
 - ‏دانلود کش را دور می‌زند: DNS دستی، DNS-over-HTTPS، IPv6، فایل HTTPS یا نبودن مقصد در address-list روتر.
 - ‏دیسک پر می‌شود: `cached_bytes` و quota و log مشاهده را بررسی کن؛ فایل pinned در پاک‌سازی quota رد می‌شود.
 - آپدیت پنل ناموفق بود یا نسخه جدید درست کار نمی‌کند: باینری قبلی در
-  `/var/lib/cache-meshy/bin/cache-meshy.prev` نگه داشته شده است. برای
-  برگشت: `sudo cp /var/lib/cache-meshy/bin/cache-meshy.prev /var/lib/cache-meshy/bin/cache-meshy`
-  و بعد `sudo systemctl restart cache-meshy`. اگر پنل گفت پوشه باینری قابل
-  نوشتن نیست، نصب هنوز چیدمان قدیمی را دارد؛ نصب‌کننده یک‌خطی را یک بار
-  دوباره اجرا کن تا مهاجرت انجام شود.
+  `/var/lib/cache-meshy/bin/cache-meshy.prev` نگه داشته شده است. نسخه جدید
+  بعد از ری‌استارت آپدیت خودش را health-check می‌کند و اگر نتواند سرو کند
+  خودکار برمی‌گردد؛ باینری‌ای که قبل از این بررسی crash کند برگشت دستی
+  می‌خواهد. هیچ‌وقت روی باینری در حال اجرا کپی نکن ‏(`cp` با خطای
+  "text file busy" رد می‌شود یا تصویر در حال اجرا را خراب می‌کند)؛ سرویس
+  را متوقف کن و با `install` برگردان، یا با `mv` روی آن rename کن:
+
+  ```bash
+  sudo systemctl stop cache-meshy
+  sudo install -m 0755 -o cache-meshy -g cache-meshy \
+    /var/lib/cache-meshy/bin/cache-meshy.prev \
+    /var/lib/cache-meshy/bin/cache-meshy
+  sudo systemctl start cache-meshy
+  ```
+
+  اگر پنل گفت پوشه باینری قابل نوشتن نیست، نصب هنوز چیدمان قدیمی را
+  دارد؛ نصب‌کننده یک‌خطی را یک بار دوباره اجرا کن تا مهاجرت انجام شود.

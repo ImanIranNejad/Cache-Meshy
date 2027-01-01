@@ -12,13 +12,16 @@ use crate::panel::PANEL_HTML;
 use crate::range::{is_multi_range, parse_content_range, parse_range};
 use crate::software::{verify_and_open as verify_software, version_path, Catalog, SoftwareFile};
 use crate::store::{now, ObjectMeta, Store, VerifyStatus};
-use crate::update::{apply_update, check_latest, current_version, ReleaseInfo};
+use crate::update::{
+    apply_update, check_latest, clear_pending_marker, current_version, read_pending_marker,
+    restore_prev, ReleaseInfo,
+};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,6 +60,24 @@ pub struct AppState {
     update_cache: Mutex<Option<(Instant, ReleaseInfo)>>,
     update_status: Mutex<UpdateStatus>,
     update_running: AtomicBool,
+    /// Serializes settings read-modify-save so concurrent panel saves
+    /// cannot clobber each other.
+    settings_lock: Mutex<()>,
+    /// Microsoft host allowlist saved to disk but not yet active
+    /// (needs a restart). Kept separately so a later settings save
+    /// does not overwrite the pending change with the runtime list.
+    pending_hosts: Mutex<Option<Vec<String>>>,
+    /// Serializes runtime-state mutation + persistence.
+    runtime_lock: Mutex<()>,
+    /// Bytes reserved by in-flight fills for quota admission.
+    reserved_bytes: Arc<Mutex<u64>>,
+    /// Earliest unix time a failed scheduled nightly run may retry.
+    nightly_retry_after: AtomicU64,
+    /// Short-lived cache-usage cache for quota admission, so a burst
+    /// of Delivery Optimization chunk fills does not rescan every
+    /// object's metadata per chunk. In-flight reservations cover the
+    /// staleness window; post-commit pruning still enforces the cap.
+    usage_cache: Mutex<Option<(Instant, u64)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,6 +134,12 @@ impl AppState {
                 ..Default::default()
             }),
             update_running: AtomicBool::new(false),
+            settings_lock: Mutex::new(()),
+            pending_hosts: Mutex::new(None),
+            runtime_lock: Mutex::new(()),
+            reserved_bytes: Arc::new(Mutex::new(0)),
+            nightly_retry_after: AtomicU64::new(0),
+            usage_cache: Mutex::new(None),
         }
     }
 
@@ -132,8 +159,9 @@ impl AppState {
     }
 
     pub fn set_cache_paused(&self, paused: bool) {
+        let _guard = self.runtime_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cache_paused.store(paused, Ordering::Relaxed);
-        self.persist_runtime_state();
+        self.persist_runtime_state_locked();
     }
 
     fn nightly_status(&self) -> NightlyStatus {
@@ -144,11 +172,15 @@ impl AppState {
     }
 
     fn update_nightly(&self, status: NightlyStatus) {
+        let _guard = self.runtime_lock.lock().unwrap_or_else(|e| e.into_inner());
         *self.nightly.lock().unwrap_or_else(|e| e.into_inner()) = status;
-        self.persist_runtime_state();
+        self.persist_runtime_state_locked();
     }
 
-    fn persist_runtime_state(&self) {
+    /// Caller holds `runtime_lock`, so the snapshot and the write are
+    /// atomic against other runtime-state changes: an older snapshot
+    /// can never rename over a newer one.
+    fn persist_runtime_state_locked(&self) {
         let runtime = RuntimeState {
             cache_stopped: self.cache_paused(),
             nightly: self.nightly_status(),
@@ -158,11 +190,17 @@ impl AppState {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let temp = self
-            .runtime_state_path
-            .with_extension(format!("json.tmp-{}", std::process::id()));
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let temp = self.runtime_state_path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let written = (|| -> io::Result<()> {
-            let mut file = File::create(&temp)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
             file.write_all(&serde_json::to_vec_pretty(&runtime).map_err(io::Error::other)?)?;
             file.sync_all()?;
             fs::rename(&temp, &self.runtime_state_path)
@@ -172,11 +210,23 @@ impl AppState {
         }
     }
 
-    fn request_restart(&self) -> bool {
-        self.restart_requested.store(true, Ordering::Relaxed);
+    fn request_restart(self: &Arc<Self>) -> bool {
         if self.restart_enabled.load(Ordering::Relaxed) {
-            thread::spawn(|| {
+            self.restart_requested.store(true, Ordering::Relaxed);
+            let state = self.clone();
+            thread::spawn(move || {
                 thread::sleep(Duration::from_millis(400));
+                // Drain: give in-flight proxy transfers up to 15s to
+                // finish instead of cutting downloads mid-body. New
+                // proxy requests during the drain get 503 (see
+                // handle_connection), so the count can actually fall.
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while (state.metrics.active_proxy_count() > 0
+                    || state.metrics.active_management_count() > 0)
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(200));
+                }
                 // systemd Restart=always relaunches the service. Outside
                 // systemd this simply exits, which the docs call out.
                 std::process::exit(0);
@@ -296,11 +346,78 @@ pub fn serve_with_config_path(config: Config, config_path: Option<PathBuf>) -> i
         "cache-meshy proxy listening on {}, management on {}",
         proxy_listen, management_listen
     );
+    // Post-update health check: if the previous version armed the
+    // pending marker for this version, prove the management listener
+    // answers /healthz, then clear it. If it cannot serve, restore
+    // the previous binary and exit so systemd relaunches it. (A
+    // binary that crashes before this point cannot roll itself back;
+    // see the manual rollback in the operations doc.)
+    {
+        let config = state.config();
+        if read_pending_marker(&config.binary_path).as_deref() == Some(current_version()) {
+            let binary_path = config.binary_path.clone();
+            thread::spawn(move || {
+                let mut healthy = false;
+                for _ in 0..25 {
+                    if health_check(management_listen) {
+                        healthy = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                if healthy {
+                    clear_pending_marker(&binary_path);
+                    eprintln!("post-update health check passed for {}", current_version());
+                } else {
+                    eprintln!(
+                        "post-update health check failed for {}; rolling back to the previous binary",
+                        current_version()
+                    );
+                    match restore_prev(&binary_path) {
+                        Ok(()) => {
+                            clear_pending_marker(&binary_path);
+                            std::process::exit(1);
+                        }
+                        Err(error) => {
+                            eprintln!("rollback failed: {error}; staying on the new binary");
+                            clear_pending_marker(&binary_path);
+                        }
+                    }
+                }
+            });
+        }
+    }
     let scheduler_state = state.clone();
     thread::spawn(move || nightly_scheduler(scheduler_state));
     let management_state = state.clone();
     thread::spawn(move || accept_loop(management, management_state, ListenerKind::Management));
     accept_loop(proxy, state, ListenerKind::Proxy)
+}
+
+fn health_check(management_listen: SocketAddr) -> bool {
+    let ip = if management_listen.ip().is_unspecified() {
+        if management_listen.is_ipv6() {
+            std::net::IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1])
+        } else {
+            std::net::IpAddr::from([127, 0, 0, 1])
+        }
+    } else {
+        management_listen.ip()
+    };
+    let address = SocketAddr::new(ip, management_listen.port());
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    stream.read_to_string(&mut response).is_ok() && response.starts_with("HTTP/1.1 200")
 }
 
 fn nightly_scheduler(state: Arc<AppState>) {
@@ -313,16 +430,20 @@ fn nightly_scheduler(state: Arc<AppState>) {
         let Ok(configured) = parse_time_of_day(&config.nightly.time) else {
             continue;
         };
+        if now() < state.nightly_retry_after.load(Ordering::Relaxed) {
+            continue;
+        }
         let clock = local_clock();
+        // Catch-up included in is_due (at/after the configured time).
+        // The date is recorded only after a successful run, so a
+        // failed or interrupted run stays due and retries after the
+        // throttle instead of being marked done.
         if is_due(
             &clock,
             configured,
             &state.nightly_status().last_scheduled_date,
         ) {
-            let mut status = state.nightly_status();
-            status.last_scheduled_date = clock.date.clone();
-            state.update_nightly(status);
-            start_nightly(state.clone(), true);
+            start_nightly(state.clone(), Some(clock.date.clone()));
         }
     }
 }
@@ -599,6 +720,19 @@ fn handle_connection(
         ListenerKind::Management => None,
         ListenerKind::Proxy => Some(state.metrics.active_proxy()),
     };
+    // Draining for a restart/update: refuse new proxy work with a
+    // retryable 503 so in-flight transfers can finish and the
+    // process can exit. Management (panel/health) stays up.
+    if kind == ListenerKind::Proxy && state.restart_requested.load(Ordering::Relaxed) {
+        return send_text(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "cache is restarting; retry shortly\n",
+            &[("Retry-After", "5")],
+        )
+        .map(|_| ());
+    }
     match kind {
         ListenerKind::Management => handle_management(&mut stream, state, &request),
         ListenerKind::Proxy => handle_proxy(&mut stream, state, &request),
@@ -690,6 +824,7 @@ fn handle_management(
                     "legacy_backfilled": outcome.legacy_backfilled,
                     "corrupt_removed": outcome.corrupt_removed,
                     "missing": outcome.missing,
+                    "errors": outcome.errors,
                     "bytes_checked": outcome.bytes_checked,
                 }),
                 false,
@@ -702,7 +837,7 @@ fn handle_management(
             };
             let config = state.config();
             let quota = match body.get("quota_bytes") {
-                None | Some(serde_json::Value::Null) => config.quotas.microsoft_bytes,
+                None | Some(serde_json::Value::Null) => effective_microsoft_cap(&config),
                 Some(value) => match value.as_u64() {
                     Some(quota) if quota <= config.quotas.total_bytes => quota,
                     _ => return send_json_error(stream, 400, "invalid quota_bytes"),
@@ -840,7 +975,7 @@ fn handle_management(
         }
         ("GET", "/api/nightly") => send_json(stream, 200, &nightly_json(state), false),
         ("POST", "/api/nightly/run") => {
-            let started = start_nightly(state.clone(), false);
+            let started = start_nightly(state.clone(), None);
             send_json(
                 stream,
                 if started { 202 } else { 200 },
@@ -946,6 +1081,38 @@ fn run_update(state: &Arc<AppState>) {
         let prev = apply_update(&release, &target, &|step| {
             set_update_status(&progress_state, "working", step, "");
         })?;
+        // Validate the new binary against the real config before
+        // restarting into it. On failure, roll back immediately
+        // while the old process is still running and healthy.
+        if let Some(config_path) = &state.config_path {
+            set_update_status(state, "working", "validating-config", "");
+            let check = std::process::Command::new(&target)
+                .arg("check-config")
+                .arg("--config")
+                .arg(config_path)
+                .output();
+            let ok = check
+                .as_ref()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !ok {
+                let detail = check
+                    .map(|output| {
+                        String::from_utf8_lossy(&output.stderr)
+                            .trim()
+                            .chars()
+                            .take(200)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_else(|e| e.to_string());
+                clear_pending_marker(&target);
+                restore_prev(&target)?;
+                return Err(format!(
+                    "new version failed check-config ({detail}); rolled back, still running {}",
+                    current_version()
+                ));
+            }
+        }
         Ok(format!(
             "installed {} (previous kept at {})",
             release.version,
@@ -954,10 +1121,18 @@ fn run_update(state: &Arc<AppState>) {
     })();
     match outcome {
         Ok(message) => {
-            set_update_status(state, "restarting", &message, "");
             state.update_running.store(false, Ordering::Relaxed);
             // systemd Restart=always relaunches with the new binary.
-            state.request_restart();
+            if state.request_restart() {
+                set_update_status(state, "restarting", &message, "");
+            } else {
+                set_update_status(
+                    state,
+                    "installed",
+                    &format!("{message}; restart the service manually to run it"),
+                    "",
+                );
+            }
         }
         Err(error) => {
             set_update_status(state, "error", "", &error);
@@ -966,8 +1141,105 @@ fn run_update(state: &Arc<AppState>) {
     }
 }
 
+/// Bytes of catalog software actually present on disk.
+fn software_stored_bytes(config: &Config) -> u64 {
+    let catalog = Catalog::load(&config.catalog_path).unwrap_or_default();
+    let mut total = 0_u64;
+    for app in &catalog.apps {
+        for version in &app.versions {
+            if let Ok(metadata) = fs::metadata(version_path(&config.software_dir, app, version)) {
+                total += metadata.len();
+            }
+        }
+    }
+    total
+}
+
+/// Effective Microsoft-cache cap: its own quota, further limited so
+/// Microsoft + software stay within the total quota. Software bytes
+/// beyond the software quota are attributed to the software side
+/// (flagged over-quota in the panel) instead of wiping the Microsoft
+/// cache to compensate for manually placed files.
+fn effective_microsoft_cap(config: &Config) -> u64 {
+    let software = software_stored_bytes(config).min(config.quotas.software_bytes);
+    config
+        .quotas
+        .microsoft_bytes
+        .min(config.quotas.total_bytes.saturating_sub(software))
+}
+
+/// Held by an in-flight fill; releases its quota reservation on drop.
+struct QuotaReservation {
+    reserved: Arc<Mutex<u64>>,
+    bytes: u64,
+}
+
+impl Drop for QuotaReservation {
+    fn drop(&mut self) {
+        let mut reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        *reserved = reserved.saturating_sub(self.bytes);
+    }
+}
+
+/// Quota admission for one fill: reserve `additional` bytes against
+/// the effective cap, pruning LRU first to make room. Concurrent
+/// fills reserve under the same lock, so parallel downloads cannot
+/// each pass admission against the same free space. `None` means
+/// stream uncached (over quota, or pinned objects fill the cap).
+fn try_reserve_quota(
+    state: &AppState,
+    config: &Config,
+    additional: u64,
+) -> Option<QuotaReservation> {
+    let cap = effective_microsoft_cap(config);
+    if additional > cap {
+        return None;
+    }
+    let mut reserved = state
+        .reserved_bytes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cached_usage = {
+        let cache = state.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
+            .map(|(_, usage)| usage)
+    };
+    let mut usage = match cached_usage {
+        Some(usage) => usage,
+        None => {
+            let usage = state.store.usage_bytes().unwrap_or(0);
+            *state.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), usage));
+            usage
+        }
+    };
+    if usage + *reserved + additional > cap {
+        let target = cap.saturating_sub(*reserved + additional);
+        let _ = state.store.prune_to_quota(target);
+        usage = state.store.usage_bytes().unwrap_or(usage);
+        *state.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), usage));
+    }
+    if usage + *reserved + additional > cap {
+        return None;
+    }
+    *reserved += additional;
+    Some(QuotaReservation {
+        reserved: state.reserved_bytes.clone(),
+        bytes: additional,
+    })
+}
+
 fn settings_json(state: &AppState) -> serde_json::Value {
     let config = state.config();
+    // Show the saved (pending-restart) allowlist when one exists, so
+    // the panel does not appear to revert the operator's change.
+    let pending_hosts = state
+        .pending_hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     serde_json::json!({
         "ok": true,
         "setup_completed": config.setup_completed,
@@ -983,7 +1255,8 @@ fn settings_json(state: &AppState) -> serde_json::Value {
         },
         "management_token_set": config.management_token.is_some(),
         "upstream_timeout_seconds": config.upstream_timeout_seconds,
-        "microsoft_hosts": config.microsoft_hosts,
+        "microsoft_hosts": pending_hosts.clone().unwrap_or_else(|| config.microsoft_hosts.clone()),
+        "microsoft_hosts_pending_restart": pending_hosts.is_some(),
         "background_downloads": {
             "max_concurrent": config.background_downloads.max_concurrent,
             "max_bytes_per_second": config.background_downloads.max_bytes_per_second,
@@ -1011,7 +1284,9 @@ fn nightly_json(state: &AppState) -> serde_json::Value {
     let status = state.nightly_status();
     let next_run = if config.nightly.enabled {
         parse_time_of_day(&config.nightly.time)
-            .map(|configured| next_run_label(&local_clock(), configured))
+            .map(|configured| {
+                next_run_label(&local_clock(), configured, &status.last_scheduled_date)
+            })
             .unwrap_or_default()
     } else {
         String::new()
@@ -1028,6 +1303,7 @@ fn nightly_json(state: &AppState) -> serde_json::Value {
         "prefetch_checked": status.prefetch_checked,
         "prefetch_stored": status.prefetch_stored,
         "prefetch_skipped_cached": status.prefetch_skipped_cached,
+        "prefetch_not_stored": status.prefetch_not_stored,
         "refresh_checked": status.refresh_checked,
         "refresh_stale_removed": status.refresh_stale_removed,
         "verified": status.verified,
@@ -1049,7 +1325,24 @@ fn handle_settings_update(
         Ok(body) => body,
         Err(error) => return send_json_error(stream, 400, &error),
     };
+    // Serialize the whole read-modify-save-apply cycle: concurrent
+    // saves must not clobber each other.
+    let _settings_guard = state
+        .settings_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut config = state.config();
+    // Start from the pending allowlist if one was saved earlier, so
+    // this save (which may not mention hosts at all) cannot clobber
+    // the pending change back to the runtime list on disk.
+    if let Some(pending) = state
+        .pending_hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        config.microsoft_hosts = pending;
+    }
     let mut restart_required = false;
 
     if let Some(value) = body.get("setup_completed") {
@@ -1196,7 +1489,7 @@ fn handle_settings_update(
             if hosts.len() != items.len() || hosts.is_empty() {
                 return send_json_error(stream, 400, "invalid microsoft_hosts");
             }
-            if hosts != config.microsoft_hosts {
+            if hosts != state.config().microsoft_hosts {
                 restart_required = true;
             }
             config.microsoft_hosts = hosts;
@@ -1217,12 +1510,22 @@ fn handle_settings_update(
     // the file only change on restart (hosts flagged above).
     let runtime_hosts = state.config().microsoft_hosts;
     let mut runtime = config.clone();
-    if restart_required {
+    if config.microsoft_hosts != runtime_hosts {
+        restart_required = true;
         runtime.microsoft_hosts = runtime_hosts;
+        *state
+            .pending_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(config.microsoft_hosts.clone());
+    } else {
+        *state
+            .pending_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
     state.replace_config(runtime);
     if config.nightly.prune_to_quota {
-        let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
+        let _ = state.store.prune_to_quota(effective_microsoft_cap(&config));
     }
     let restart = body.get("restart").and_then(|v| v.as_bool()) == Some(true);
     let will_exit = if restart {
@@ -1246,7 +1549,7 @@ fn handle_settings_update(
     )
 }
 
-fn start_nightly(state: Arc<AppState>, scheduled: bool) -> bool {
+fn start_nightly(state: Arc<AppState>, scheduled_date: Option<String>) -> bool {
     if state
         .nightly_running
         .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
@@ -1255,18 +1558,18 @@ fn start_nightly(state: Arc<AppState>, scheduled: bool) -> bool {
         return false;
     }
     thread::spawn(move || {
-        run_nightly(&state, scheduled);
+        run_nightly(&state, scheduled_date.as_deref());
         state.nightly_running.store(false, Ordering::Relaxed);
     });
     true
 }
 
-fn run_nightly(state: &AppState, scheduled: bool) {
+fn run_nightly(state: &AppState, scheduled_date: Option<&str>) {
     let config = state.config();
     let mut status = state.nightly_status();
     status.running = true;
     status.last_started_at = now();
-    status.last_result = if scheduled {
+    status.last_result = if scheduled_date.is_some() {
         "running (scheduled)".to_owned()
     } else {
         "running (manual)".to_owned()
@@ -1274,6 +1577,7 @@ fn run_nightly(state: &AppState, scheduled: bool) {
     status.prefetch_checked = 0;
     status.prefetch_stored = 0;
     status.prefetch_skipped_cached = 0;
+    status.prefetch_not_stored = 0;
     status.refresh_checked = 0;
     status.refresh_stale_removed = 0;
     status.verified = 0;
@@ -1285,15 +1589,25 @@ fn run_nightly(state: &AppState, scheduled: bool) {
     status.errors = 0;
     state.update_nightly(status.clone());
 
+    // Pause/stop is rechecked between (and within) phases: stopping
+    // the cache mid-run must not let later phases keep downloading,
+    // deleting, or pruning behind the operator's back.
+    let mut stopped = state.cache_paused();
+
     // 1) Prefetch explicitly configured allowlisted URLs. This cannot
     //    discover a PC's future KB/driver payloads; the first PC still
     //    fills those, then every other PC hits.
-    if !state.cache_paused() {
+    if !stopped {
         for url in &config.nightly.prefetch_urls {
+            if state.cache_paused() {
+                stopped = true;
+                break;
+            }
             status.prefetch_checked += 1;
             match prefetch_url(state, &config, url) {
-                Ok(true) => status.prefetch_stored += 1,
-                Ok(false) => status.prefetch_skipped_cached += 1,
+                Ok(PrefetchOutcome::Stored) => status.prefetch_stored += 1,
+                Ok(PrefetchOutcome::AlreadyCached) => status.prefetch_skipped_cached += 1,
+                Ok(PrefetchOutcome::NotStored) => status.prefetch_not_stored += 1,
                 Err(error) => {
                     status.errors += 1;
                     eprintln!("nightly prefetch failed for {url}: {error}");
@@ -1305,7 +1619,7 @@ fn run_nightly(state: &AppState, scheduled: bool) {
     // 2) Revalidate recent objects with HEAD where the stored path is
     //    usable (signed/redacted paths cannot be reconstructed). Stale
     //    objects are removed so the next client refetches fresh bytes.
-    if config.nightly.refresh_recent && config.nightly.refresh_limit > 0 {
+    if !stopped && config.nightly.refresh_recent && config.nightly.refresh_limit > 0 {
         // Filter (pinned, redacted, not allowlisted) before applying
         // the limit; complete objects longest-unrevalidated first.
         let objects = refresh_candidates(
@@ -1314,6 +1628,10 @@ fn run_nightly(state: &AppState, scheduled: bool) {
             config.nightly.refresh_limit,
         );
         for meta in objects {
+            if state.cache_paused() {
+                stopped = true;
+                break;
+            }
             status.refresh_checked += 1;
             match head_upstream(state, &config, &meta.host, &meta.path_and_query) {
                 Ok((status_code, headers)) => {
@@ -1352,11 +1670,16 @@ fn run_nightly(state: &AppState, scheduled: bool) {
     }
 
     // 3) Integrity, LRU prune to quota, stale tmp/quarantine cleanup.
-    if config.nightly.verify_all {
+    if !stopped && state.cache_paused() {
+        stopped = true;
+    }
+    if !stopped && config.nightly.verify_all {
         match state.store.verify_all() {
             Ok(outcome) => {
                 status.verified = outcome.verified + outcome.legacy_backfilled;
                 status.corrupt_removed = outcome.corrupt_removed;
+                // Per-object errors are counted, not fatal to the rest.
+                status.errors += outcome.errors;
                 state.metrics.record_integrity_counts(
                     outcome.verified,
                     outcome.legacy_backfilled,
@@ -1366,10 +1689,13 @@ fn run_nightly(state: &AppState, scheduled: bool) {
             Err(_) => status.errors += 1,
         }
     }
-    if config.nightly.prune_to_quota {
+    if !stopped && state.cache_paused() {
+        stopped = true;
+    }
+    if !stopped && config.nightly.prune_to_quota {
         match state
             .store
-            .prune_to_quota_outcome(config.quotas.microsoft_bytes)
+            .prune_to_quota_outcome(effective_microsoft_cap(&config))
         {
             Ok(outcome) => {
                 status.pruned_objects = outcome.objects;
@@ -1378,31 +1704,59 @@ fn run_nightly(state: &AppState, scheduled: bool) {
             Err(_) => status.errors += 1,
         }
     }
-    match state.store.cleanup_old(
-        config.nightly.cleanup_tmp_after_hours.saturating_mul(3600),
-        config
-            .nightly
-            .cleanup_quarantine_after_days
-            .saturating_mul(86_400),
-    ) {
-        Ok((tmp, quarantine)) => {
-            status.tmp_removed = tmp;
-            status.quarantine_removed = quarantine;
+    if !stopped && state.cache_paused() {
+        stopped = true;
+    }
+    if !stopped {
+        match state.store.cleanup_old(
+            config.nightly.cleanup_tmp_after_hours.saturating_mul(3600),
+            config
+                .nightly
+                .cleanup_quarantine_after_days
+                .saturating_mul(86_400),
+        ) {
+            Ok((tmp, quarantine)) => {
+                status.tmp_removed = tmp;
+                status.quarantine_removed = quarantine;
+            }
+            Err(_) => status.errors += 1,
         }
-        Err(_) => status.errors += 1,
     }
 
     status.running = false;
     status.last_finished_at = now();
-    status.last_result = if status.errors == 0 {
+    let success = !stopped && status.errors == 0;
+    status.last_result = if stopped {
+        "stopped (cache paused)".to_owned()
+    } else if status.errors == 0 {
         "ok".to_owned()
     } else {
         format!("completed with {} error(s)", status.errors)
     };
+    // Only a successful scheduled run marks the date done. A failed
+    // or stopped run stays due; the scheduler retries after an hour
+    // instead of hammering every 20 seconds.
+    if let Some(date) = scheduled_date {
+        if success {
+            status.last_scheduled_date = date.to_owned();
+            state.nightly_retry_after.store(0, Ordering::Relaxed);
+        } else {
+            state
+                .nightly_retry_after
+                .store(now() + 3600, Ordering::Relaxed);
+        }
+    }
     state.update_nightly(status);
 }
 
-fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool> {
+enum PrefetchOutcome {
+    Stored,
+    AlreadyCached,
+    /// Fetched but not stored (non-200, no-store, over quota, ...).
+    NotStored,
+}
+
+fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<PrefetchOutcome> {
     let (host, path) = parse_prefetch_url(url).map_err(|e| invalid(&e))?;
     if !is_allowed(&config.microsoft_hosts, &host) {
         return Err(invalid("prefetch host is not allowlisted"));
@@ -1418,7 +1772,7 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool
             .is_some_and(|meta| meta.complete && meta.is_fresh(now()))
     });
     if already_complete {
-        return Ok(false);
+        return Ok(PrefetchOutcome::AlreadyCached);
     }
     let request = Request {
         method: "GET".to_owned(),
@@ -1427,7 +1781,7 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool
         body: Vec::new(),
     };
     let mut sink = io::sink();
-    let (_status, _sent, stored) = fetch_upstream(
+    let (status, sent, stored) = fetch_upstream(
         &mut sink,
         state,
         &request,
@@ -1440,7 +1794,14 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool
         None,
     )
     .map_err(|failure| failure.error)?;
-    Ok(stored)
+    // Prefetch bytes are internet bytes even though no client PC was
+    // served; count them in the persisted totals.
+    state.metrics.record_prefetch(&host, sent, status >= 400);
+    Ok(if stored {
+        PrefetchOutcome::Stored
+    } else {
+        PrefetchOutcome::NotStored
+    })
 }
 
 fn head_upstream(
@@ -1820,6 +2181,13 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
                 "microsoft_bytes": config.quotas.microsoft_bytes,
                 "software_bytes": config.quotas.software_bytes,
                 "total_bytes": config.quotas.total_bytes,
+                "microsoft_used_bytes": cached_bytes,
+                "software_used_bytes": software_stored_bytes,
+                "total_used_bytes": cached_bytes + software_stored_bytes,
+                "microsoft_over_quota": cached_bytes > config.quotas.microsoft_bytes,
+                "software_over_quota": software_stored_bytes > config.quotas.software_bytes,
+                "total_over_quota": cached_bytes + software_stored_bytes > config.quotas.total_bytes,
+                "effective_microsoft_cap_bytes": effective_microsoft_cap(&config),
             }),
         );
         // Backward-compatible names from the first /status response.
@@ -1961,6 +2329,22 @@ fn serve_software(
         record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
     }
+    // Software quota admission: a single installer larger than the
+    // whole software quota can never fit; refuse it loudly instead
+    // of silently exceeding the quota. (Files already placed by the
+    // operator are never deleted by quota enforcement; the panel
+    // flags the repository over-quota instead.)
+    if version.size_bytes > config.quotas.software_bytes {
+        record_software(state, stream, request, path, "SOFTWARE-ERROR", 507, 0);
+        return send_text(
+            stream,
+            507,
+            "Insufficient Storage",
+            "installer exceeds the software quota\n",
+            &[],
+        )
+        .map(|_| ());
+    }
     // Size and SHA-256 are verified before any byte is served, and
     // the verified handle is what gets served.
     let file = match verify_software(&config.software_dir, app, version) {
@@ -2014,13 +2398,17 @@ fn serve_software(
         stream,
         request,
         path,
-        if result.is_ok() {
-            "SOFTWARE"
-        } else {
+        // HEAD is not a download, and a 416 error body is not
+        // software bytes served.
+        if result.is_err() || status == 416 {
             "SOFTWARE-ERROR"
+        } else if request.method == "HEAD" {
+            "SOFTWARE-HEAD"
+        } else {
+            "SOFTWARE"
         },
         status,
-        sent,
+        if status == 416 { 0 } else { sent },
     );
     Ok(())
 }
@@ -2171,7 +2559,13 @@ fn handle_proxy(
                 &host,
                 &path,
                 true,
-                if partial { "ERROR-PARTIAL" } else { "HIT" },
+                if partial {
+                    "ERROR-PARTIAL"
+                } else if status == 416 {
+                    "RANGE-ERROR"
+                } else {
+                    "HIT"
+                },
                 status,
                 sent,
             );
@@ -2199,7 +2593,13 @@ fn handle_proxy(
                 &host,
                 &path,
                 true,
-                if partial { "ERROR-PARTIAL" } else { "HIT" },
+                if partial {
+                    "ERROR-PARTIAL"
+                } else if status == 416 {
+                    "RANGE-ERROR"
+                } else {
+                    "HIT"
+                },
                 status,
                 sent,
             );
@@ -2226,7 +2626,14 @@ fn handle_proxy(
                 &host,
                 &path,
                 candidate,
-                if cached {
+                // HEAD transfers no body and an upstream 4xx/5xx is
+                // not a cache MISS: neither may pollute the hit rate
+                // or the fetched-bytes totals as a download.
+                if request.method == "HEAD" {
+                    "HEAD"
+                } else if status >= 400 {
+                    "UPSTREAM-ERROR"
+                } else if cached {
                     "MISS-STORED"
                 } else if caching_active {
                     "MISS"
@@ -2602,22 +3009,24 @@ fn fetch_upstream(
     let content_range = headers
         .get("content-range")
         .and_then(|value| parse_content_range(value));
+    // Quota admission (below) decides whether these may be stored:
+    // the effective cap is the Microsoft quota limited by the total
+    // quota minus software, with in-flight fills reserved against it.
+    // A sparse chunk is admitted by its covered bytes, not the full
+    // object length.
     let store_full = cache_key.is_some()
         && request.method == "GET"
         && status == 200
         && body_allowed
         && content_length.is_some()
-        && !encoded
-        && content_length.unwrap_or(0) <= config.quotas.microsoft_bytes;
+        && !encoded;
     let store_chunk = cache_key.is_some()
         && request.method == "GET"
         && status == 206
         && body_allowed
         && !encoded
-        && content_range.is_some_and(|(range, total)| {
-            total <= config.quotas.microsoft_bytes
-                && content_length.map_or(true, |len| len == range.len())
-        });
+        && content_range
+            .is_some_and(|(range, _total)| content_length.is_none_or(|len| len == range.len()));
     // Freshness/privacy: no-store/private/no-cache, Set-Cookie, an
     // uncaptured Vary, or a request carrying credentials/cookies is
     // never stored. Mutable metadata gets a short TTL.
@@ -2651,7 +3060,35 @@ fn fetch_upstream(
     };
     let store_full = store_full && fresh_until.is_some();
     let store_chunk = store_chunk && fresh_until.is_some();
-    let can_store = store_full || store_chunk;
+    // Reserve quota for the bytes this fill will add (minus what the
+    // object already covers). Over quota: stream uncached.
+    let _quota_reservation = if store_full || store_chunk {
+        let key = cache_key.expect("checked");
+        let existing = state
+            .store
+            .peek_meta(key)
+            .ok()
+            .flatten()
+            .map(|meta| meta.stored_bytes())
+            .unwrap_or(0);
+        let additional = if store_full {
+            content_length.unwrap_or(0).saturating_sub(existing)
+        } else {
+            content_range.map(|(range, _)| range.len()).unwrap_or(0)
+        };
+        match try_reserve_quota(state, &config, additional) {
+            Some(reservation) => Some(reservation),
+            None => {
+                eprintln!(
+                    "quota admission refused storing {host}{path} ({additional} new bytes); streaming uncached"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let can_store = (store_full || store_chunk) && _quota_reservation.is_some();
     let mut temp_file = None;
     let mut temp_path = None;
     if can_store {
@@ -2816,7 +3253,7 @@ fn fetch_upstream(
             Ok(value) => {
                 stored = value;
                 if stored {
-                    let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
+                    let _ = state.store.prune_to_quota(effective_microsoft_cap(&config));
                 }
             }
             Err(error) => {

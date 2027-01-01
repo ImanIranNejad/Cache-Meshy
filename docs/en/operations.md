@@ -41,17 +41,25 @@ service stops; no client DNS change should be needed.
 
 ## Backup
 
-Back up these paths:
+Back up these paths (adjust for any custom paths in the config):
 
 ```text
 /etc/cache-meshy/config.toml
 /etc/cache-meshy/software.toml
 /var/lib/cache-meshy/software/
 /var/lib/cache-meshy/metrics.json
+/var/lib/cache-meshy/service-state.json
+/var/lib/cache-meshy/bin/cache-meshy
+/var/lib/cache-meshy/bin/cache-meshy.prev
+/var/log/cache-meshy/observations.jsonl
 ```
 
-The Microsoft object cache under `/var/lib/cache-meshy/cache/` can be rebuilt
-and does not need backup. Observation logs are worth keeping during phase 0.
+`service-state.json` holds the stopped/paused state and nightly status;
+the two binaries let you restore the exact running version (the
+root-owned CLI copy `/usr/local/bin/cache-meshy` is refreshed by the
+installer and does not need separate backup). The Microsoft object
+cache under `/var/lib/cache-meshy/cache/` (including `quarantine/`) can
+be rebuilt and does not need backup.
 
 ## Troubleshooting
 
@@ -72,8 +80,21 @@ and does not need backup. Observation logs are worth keeping during phase 0.
 - Disk filling: check `cached_bytes`, quotas and observation logs; pinned
   objects are skipped by quota pruning.
 - Panel update fails or the new version misbehaves: the previous binary
-  is kept at `/var/lib/cache-meshy/bin/cache-meshy.prev`. Roll back with
-  `sudo cp /var/lib/cache-meshy/bin/cache-meshy.prev /var/lib/cache-meshy/bin/cache-meshy`
-  and `sudo systemctl restart cache-meshy`. If the panel says the binary
-  directory is not writable, the install still uses the old layout; rerun
-  the one-line installer once to migrate.
+  is kept at `/var/lib/cache-meshy/bin/cache-meshy.prev`. The new version
+  health-checks itself after the update restart and rolls back
+  automatically if it cannot serve; a binary that crashes before that
+  check needs a manual rollback. Never copy over the running binary
+  (`cp` fails with "text file busy" or corrupts the running image);
+  stop the service and use `install`, or rename over it with `mv`:
+
+  ```bash
+  sudo systemctl stop cache-meshy
+  sudo install -m 0755 -o cache-meshy -g cache-meshy \
+    /var/lib/cache-meshy/bin/cache-meshy.prev \
+    /var/lib/cache-meshy/bin/cache-meshy
+  sudo systemctl start cache-meshy
+  ```
+
+  If the panel says the binary directory is not writable, the install
+  still uses the old layout; rerun the one-line installer once to
+  migrate.

@@ -4,6 +4,54 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.6
+
+### Fixed
+- Installer: the candidate binary and config are validated before
+  anything changes, downgrades are refused, and binaries are replaced
+  atomically with the previous version kept as `.prev`. A failed
+  health check after an update rolls back to the previous binary
+  automatically. A release checksum mismatch (or missing
+  `SHA256SUMS`) is a hard failure; only a 404 falls back to a source
+  build, pinned to the release tag (Rust >= 1.85 required).
+  `--ref`/`--repo` are honored for both release assets and source
+  clones, conflicting flags are rejected, `--purge` alone does
+  nothing, symlinked managed paths are refused instead of followed,
+  existing directory modes are preserved, and custom config
+  paths/ports are honored in the systemd unit, firewall, health
+  check and purge. `/usr/local/bin/cache-meshy` is now a root-owned
+  CLI copy updated only by the installer, not a symlink to the
+  service-user-owned binary.
+- Panel update: the target must be the actually running binary, the
+  downloaded version must match exactly (no prefix match), downloads
+  have stall/total timeouts, in-flight proxy transfers drain before
+  the restart, the new binary is validated against the real config
+  before restarting, and it health-checks itself after the restart
+  with automatic rollback to the fsynced `.prev` if it cannot serve.
+  Temp files are unique per operation.
+- Settings/state persistence: concurrent saves are serialized with
+  unique temp files, and a pending Microsoft-host allowlist change is
+  no longer clobbered by a later save.
+- Nightly: a run missed while the VM was off catches up later that
+  day, the date is marked done only after success (failures retry
+  after an hour), pause/stop is rechecked between phases, prefetch
+  outcomes distinguish stored / already-cached / not-stored / errors,
+  tmp cleanup never removes an active fill, quarantine cleanup ages
+  from the quarantine timestamp, and verify-all continues past
+  per-object errors.
+- Quotas/metrics: Microsoft fills are admitted with in-flight
+  reservations against the Microsoft quota limited by the total quota
+  minus software; a single software installer larger than the
+  software quota is refused and over-quota state is flagged in the
+  panel/API. HEAD requests, upstream 4xx/5xx and 416 range errors no
+  longer pollute hit rate or byte totals, prefetch bytes count as
+  fetched from the internet, and live-rate sampling re-seeds after
+  idle instead of diluting over the gap.
+- Docs: architecture describes sparse Range-chunk storage as
+  implemented, the example config matches the real fields, the backup
+  list is complete, and rollback instructions use stop + `install`
+  instead of copying over a running binary.
+
 ## 0.5.5
 
 ### Fixed

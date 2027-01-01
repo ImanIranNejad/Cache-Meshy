@@ -3,6 +3,14 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Serializes config saves process-wide: two concurrent settings
+/// updates must not interleave temp files or rename an older config
+/// over a newer one.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -230,6 +238,7 @@ impl Config {
     /// Atomically replace the TOML config. Comments are not preserved;
     /// every field (including paths, listeners and token) is written.
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.validate()?;
         let text =
             toml::to_string_pretty(self).map_err(|e| format!("cannot serialize config: {e}"))?;
@@ -239,13 +248,16 @@ impl Config {
                     .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
             }
         }
-        let temp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("toml.tmp-{}-{n}", std::process::id()));
         let write = (|| -> std::io::Result<()> {
             // The config can hold the management token: create the temp
             // file 0600 so the renamed config is never group/world
             // readable, whatever the umask or previous file mode was.
             let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
+            // create_new: the unique temp name must not already exist
+            // (a leftover or a planted symlink is never followed).
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -255,8 +267,6 @@ impl Config {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                // A leftover temp file from an earlier crash could carry
-                // wider permissions; mode() only applies on creation.
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
             file.write_all(text.as_bytes())?;

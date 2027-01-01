@@ -15,6 +15,10 @@ software_dir = "/var/lib/cache-meshy/software"
 catalog_path = "/etc/cache-meshy/software.toml"
 observation_log = "/var/log/cache-meshy/observations.jsonl"
 metrics_path = "/var/lib/cache-meshy/metrics.json"
+# Runnable service binary the panel self-update replaces. The installer
+# keeps it owned by the service user; /usr/local/bin/cache-meshy is a
+# separate root-owned CLI copy refreshed only by the installer.
+binary_path = "/var/lib/cache-meshy/bin/cache-meshy"
 # false = first panel visit opens the setup wizard. The installer writes
 # false only for a brand-new config; older configs without this line are
 # treated as already set up.
@@ -36,8 +40,17 @@ microsoft_hosts = [
 # prove the router steers nothing except intended Microsoft destinations.
 unknown_host_policy = "passthrough"
 upstream_timeout_seconds = 30
+# Upstream port. Normally 80; a different value is for local tests only.
+upstream_port = 80
+# upstream_connect_host = "127.0.0.1"  # local tests only; do not set in production
 
 [quotas]
+# Microsoft fills are admitted (with in-flight reservations) against
+# microsoft_bytes, further limited so Microsoft + software stay within
+# total_bytes; over-quota fills stream uncached and LRU pruning makes
+# room. A single software installer larger than software_bytes is
+# refused; manually placed software files are never deleted by quota
+# enforcement, the panel flags the repository over-quota instead.
 microsoft_bytes = 193273528320
 software_bytes = 64424509440
 total_bytes = 279172874240

@@ -99,7 +99,7 @@ impl ObjectMeta {
 
 impl ObjectMeta {
     pub fn is_fresh(&self, at: u64) -> bool {
-        self.fresh_until.map_or(true, |until| until > at)
+        self.fresh_until.is_none_or(|until| until > at)
     }
 }
 
@@ -265,6 +265,9 @@ pub struct VerifyAllOutcome {
     pub legacy_backfilled: u64,
     pub corrupt_removed: u64,
     pub missing: u64,
+    /// Per-object verification errors (I/O etc.). One bad object must
+    /// not abort verification of the rest.
+    pub errors: u64,
     pub bytes_checked: u64,
 }
 
@@ -731,8 +734,7 @@ impl Store {
     ) -> io::Result<bool> {
         let key = CacheKey(template.key.clone());
         let chunk_len = fs::metadata(temp)?.len();
-        if total == 0 || chunk_len == 0 || start.checked_add(chunk_len).map_or(true, |e| e > total)
-        {
+        if total == 0 || chunk_len == 0 || start.checked_add(chunk_len).is_none_or(|e| e > total) {
             let _ = fs::remove_file(temp);
             return Ok(false);
         }
@@ -948,11 +950,17 @@ impl Store {
             outcome.checked += 1;
             outcome.bytes_checked += meta.stored_bytes();
             let key = CacheKey(meta.key.clone());
-            match self.verify(&key)?.status {
-                VerifyStatus::Verified => outcome.verified += 1,
-                VerifyStatus::LegacyBackfilled => outcome.legacy_backfilled += 1,
-                VerifyStatus::CorruptRemoved => outcome.corrupt_removed += 1,
-                VerifyStatus::Missing => outcome.missing += 1,
+            match self.verify(&key) {
+                Ok(verified) => match verified.status {
+                    VerifyStatus::Verified => outcome.verified += 1,
+                    VerifyStatus::LegacyBackfilled => outcome.legacy_backfilled += 1,
+                    VerifyStatus::CorruptRemoved => outcome.corrupt_removed += 1,
+                    VerifyStatus::Missing => outcome.missing += 1,
+                },
+                Err(error) => {
+                    outcome.errors += 1;
+                    eprintln!("verify-all: cannot verify {}: {error}", meta.key);
+                }
             }
         }
         Ok(outcome)
@@ -1256,39 +1264,71 @@ impl Store {
 
     /// Remove stale partial downloads and old quarantined objects.
     /// Returns (tmp_removed, quarantine_removed).
+    ///
+    /// A tmp file that is still open (an active fill, however slow) is
+    /// never removed. Quarantine age is measured from the quarantine
+    /// timestamp embedded in the file name, not the file mtime:
+    /// renaming preserves the original object's mtime, so an old
+    /// object quarantined today would otherwise be deleted at once.
     pub fn cleanup_old(
         &self,
         tmp_max_age_seconds: u64,
         quarantine_max_age_seconds: u64,
     ) -> io::Result<(u64, u64)> {
-        fn sweep(dir: &Path, max_age: u64) -> io::Result<u64> {
+        fn mtime(entry: &fs::DirEntry) -> u64 {
+            entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or_else(now)
+        }
+        fn sweep(
+            dir: &Path,
+            max_age: u64,
+            age_of: &dyn Fn(&fs::DirEntry) -> u64,
+            skip: &dyn Fn(&Path) -> bool,
+        ) -> io::Result<u64> {
             if max_age == 0 || !dir.exists() {
                 return Ok(0);
             }
             let cutoff = now().saturating_sub(max_age);
             let mut removed = 0;
             for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_file() {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => continue,
+                };
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     continue;
                 }
-                let modified = entry
-                    .metadata()?
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(now());
-                if modified <= cutoff && fs::remove_file(entry.path()).is_ok() {
+                if skip(&entry.path()) {
+                    continue;
+                }
+                if age_of(&entry) <= cutoff && fs::remove_file(entry.path()).is_ok() {
                     removed += 1;
                 }
             }
             Ok(removed)
         }
-        Ok((
-            sweep(&self.root.join("tmp"), tmp_max_age_seconds)?,
-            sweep(&self.root.join("quarantine"), quarantine_max_age_seconds)?,
-        ))
+        let open = open_file_paths();
+        let tmp_removed = sweep(
+            &self.root.join("tmp"),
+            tmp_max_age_seconds,
+            &mtime,
+            &|path| {
+                let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                open.contains(&canonical)
+            },
+        )?;
+        let quarantine_removed = sweep(
+            &self.root.join("quarantine"),
+            quarantine_max_age_seconds,
+            &|entry| quarantine_timestamp(&entry.path()).unwrap_or_else(|| mtime(entry)),
+            &|_| false,
+        )?;
+        Ok((tmp_removed, quarantine_removed))
     }
 
     pub fn prune_to_quota(&self, quota: u64) -> io::Result<u64> {
@@ -1317,6 +1357,45 @@ impl Store {
         }
         Ok(outcome)
     }
+}
+
+/// Quarantine file names are `<key>-<unix-stamp>-<counter>.<ext>`.
+fn quarantine_timestamp(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    let mut parts = stem.rsplitn(3, '-');
+    let _counter = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
+/// Canonical paths of files currently open by any process (Linux
+/// `/proc`). Used to keep cleanup away from active fills. Empty on
+/// other platforms or when /proc is unreadable; the age threshold
+/// still applies there.
+fn open_file_paths() -> std::collections::HashSet<PathBuf> {
+    let mut open = std::collections::HashSet::new();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return open;
+    };
+    for process in processes.flatten() {
+        if !process
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = fs::read_link(fd.path()) {
+                let text = target.to_string_lossy();
+                let path = text.strip_suffix(" (deleted)").unwrap_or(&text);
+                open.insert(PathBuf::from(path));
+            }
+        }
+    }
+    open
 }
 
 pub fn hash_file(path: &Path) -> io::Result<String> {
@@ -1375,6 +1454,47 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&path);
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_uses_quarantine_stamp_and_skips_open_tmp() {
+        let root = temp_dir("cleanup");
+        let store = Store::new(root.clone());
+        let quarantine = root.join("quarantine");
+        let tmp = root.join("tmp");
+        fs::create_dir_all(&quarantine).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        let stamp = now();
+        // Quarantined just now, but the object itself is ancient:
+        // mtime must not make it instantly deletable.
+        let recent = quarantine.join(format!("{}-{stamp}-1.bin", "a".repeat(64)));
+        fs::write(&recent, b"x").unwrap();
+        let ancient = quarantine.join(format!("{}-{}-2.bin", "b".repeat(64), stamp - 40 * 86_400));
+        fs::write(&ancient, b"x").unwrap();
+        let stale_tmp = tmp.join("stale.part");
+        fs::write(&stale_tmp, b"x").unwrap();
+        let active_tmp = tmp.join("active.part");
+        fs::write(&active_tmp, b"x").unwrap();
+        // Age every mtime far into the past.
+        for path in [&recent, &ancient, &stale_tmp, &active_tmp] {
+            let status = std::process::Command::new("touch")
+                .args(["-d", "@1000000000"])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        // Keep the active fill open, like a slow download would.
+        let _active = File::open(&active_tmp).unwrap();
+        let (tmp_removed, quarantine_removed) = store.cleanup_old(3600, 30 * 86_400).unwrap();
+        assert_eq!(tmp_removed, 1, "only the stale, closed tmp file");
+        assert_eq!(quarantine_removed, 1, "only the long-quarantined file");
+        assert!(recent.exists());
+        assert!(active_tmp.exists());
+        assert!(!ancient.exists());
+        assert!(!stale_tmp.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

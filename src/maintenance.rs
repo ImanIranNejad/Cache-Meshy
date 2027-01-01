@@ -12,6 +12,11 @@ pub struct NightlyStatus {
     pub prefetch_checked: u64,
     pub prefetch_stored: u64,
     pub prefetch_skipped_cached: u64,
+    /// Fetched (or attempted) but not stored: non-200, no-store,
+    /// over quota, encoded, and similar. Distinct from already-cached
+    /// skips and from transport errors (counted in `errors`).
+    #[serde(default)]
+    pub prefetch_not_stored: u64,
     pub refresh_checked: u64,
     pub refresh_stale_removed: u64,
     pub verified: u64,
@@ -58,14 +63,28 @@ pub fn local_clock() -> LocalClock {
     }
 }
 
+/// Due at or after the configured minute, once per local date. The
+/// at-or-after rule is the catch-up: a VM that was off (or a service
+/// that was stopped) at 03:00 runs the missed maintenance when it
+/// comes back later that day instead of silently skipping a day.
+/// `last_scheduled_date` is only recorded after a successful run, so
+/// a failed run stays due (the scheduler throttles retries).
 pub fn is_due(clock: &LocalClock, configured: (u32, u32), last_scheduled_date: &str) -> bool {
-    clock.hour == configured.0 && clock.minute == configured.1 && last_scheduled_date != clock.date
+    clock.hour * 60 + clock.minute >= configured.0 * 60 + configured.1
+        && last_scheduled_date != clock.date
 }
 
-pub fn next_run_label(clock: &LocalClock, configured: (u32, u32)) -> String {
-    let now_minutes = clock.hour * 60 + clock.minute;
-    let target = configured.0 * 60 + configured.1;
-    let date = if now_minutes < target {
+pub fn next_run_label(
+    clock: &LocalClock,
+    configured: (u32, u32),
+    last_scheduled_date: &str,
+) -> String {
+    // Still due today (not yet run, or the last attempt failed): the
+    // next run is today at the configured time, i.e. as soon as the
+    // scheduler's retry throttle allows, not tomorrow.
+    let date = if is_due(clock, configured, last_scheduled_date)
+        || clock.hour * 60 + clock.minute < configured.0 * 60 + configured.1
+    {
         clock.date.clone()
     } else {
         add_days(&clock.date, 1)
@@ -338,25 +357,33 @@ mod tests {
     }
 
     #[test]
-    fn due_once_per_day_at_configured_minute() {
+    fn due_once_per_day_at_or_after_configured_minute() {
         assert!(is_due(&clock("2026-12-31", 3, 0), (3, 0), ""));
         assert!(!is_due(&clock("2026-12-31", 3, 0), (3, 0), "2026-12-31"));
-        assert!(!is_due(&clock("2026-12-31", 3, 1), (3, 0), ""));
+        // Catch-up: the VM was off at 03:00 and came back at 09:30.
+        assert!(is_due(&clock("2026-12-31", 9, 30), (3, 0), "2026-12-30"));
+        assert!(!is_due(&clock("2026-12-31", 2, 59), (3, 0), ""));
         assert!(is_due(&clock("2027-01-01", 3, 0), (3, 0), "2026-12-31"));
     }
 
     #[test]
     fn next_run_rolls_over_month_and_year() {
         assert_eq!(
-            next_run_label(&clock("2026-12-31", 2, 0), (3, 0)),
+            next_run_label(&clock("2026-12-31", 2, 0), (3, 0), ""),
+            "2026-12-31 03:00"
+        );
+        // Ran successfully today: next is tomorrow.
+        assert_eq!(
+            next_run_label(&clock("2026-12-31", 3, 0), (3, 0), "2026-12-31"),
+            "2027-01-01 03:00"
+        );
+        // Missed/failed today: still due today (catch-up).
+        assert_eq!(
+            next_run_label(&clock("2026-12-31", 9, 0), (3, 0), "2026-12-30"),
             "2026-12-31 03:00"
         );
         assert_eq!(
-            next_run_label(&clock("2026-12-31", 3, 0), (3, 0)),
-            "2027-01-01 03:00"
-        );
-        assert_eq!(
-            next_run_label(&clock("2026-02-28", 23, 0), (3, 0)),
+            next_run_label(&clock("2026-02-28", 23, 0), (3, 0), "2026-02-28"),
             "2026-03-01 03:00"
         );
     }

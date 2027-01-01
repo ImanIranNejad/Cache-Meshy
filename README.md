@@ -69,11 +69,13 @@ Implemented and tested locally:
 
 - HTTP forward/transparent-style proxy handling for GET/HEAD.
 - Microsoft host allowlist; unknown hosts pass through or are rejected by config.
-- Complete-object cache storage with metadata, range reads, quota pruning and
-  SHA-256 integrity: hashed at commit, re-verified before every HIT, corrupt
-  objects quarantined and refetched instead of ever being served.
-- Simultaneous full-object fill coalescing: one upstream fill, followers wait
-  and then read the completed object.
+- Complete and sparse (partial Range-chunk) cache storage with metadata,
+  range reads, quota admission/pruning and SHA-256 integrity: hashed at
+  commit, re-verified before every HIT, corrupt objects quarantined and
+  refetched instead of ever being served. Delivery Optimization chunks
+  from host variants with signed queries key to one canonical object.
+- Simultaneous fill coalescing per object/range: one upstream fill,
+  followers wait and then read from cache.
 - Observation JSONL logs with signed-query redaction.
 - Software catalog schema, SHA-256/size verification, current+previous
   retention logic and LAN file serving.

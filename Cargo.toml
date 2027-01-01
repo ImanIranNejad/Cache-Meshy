@@ -1,10 +1,9 @@
 [package]
 name = "cache-meshy"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 description = "LAN cache for Microsoft downloads and selected software installers"
-homepage = "https://github.com/ImanIranNejad/Cache-Meshy"
 repository = "https://github.com/ImanIranNejad/Cache-Meshy"
 
 [dependencies]

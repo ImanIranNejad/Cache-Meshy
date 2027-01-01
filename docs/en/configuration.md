@@ -21,6 +21,11 @@ Important fields:
 - `catalog_path`: selected-software catalog.
 - `observation_log`: JSONL phase-0/proxy observations.
 - `metrics_path`: durable cumulative counters, host totals and recent events.
+  `service-state.json` (paused state, nightly status) lives next to it.
+- `binary_path`: runnable service binary the panel self-update replaces,
+  owned by the service user. `/usr/local/bin/cache-meshy` is a separate
+  root-owned CLI copy refreshed only by the installer.
+- `upstream_port`: normally `80`; other values are for local tests only.
 - `management_token`: optional token for the panel, metrics API and software
   downloads. `/healthz` remains open. Keep 8080 LAN-only even with a token.
 - `microsoft_hosts`: exact hosts or `*.suffix` wildcard patterns. A wildcard
@@ -28,7 +33,13 @@ Important fields:
 - `unknown_host_policy`: `passthrough` forwards and logs unknown HTTP hosts
   without caching; `reject` returns 403. Start with `passthrough` during
   phase 0 unless the router is proven to steer only intended destinations.
-- `quotas`: Microsoft, software and total byte limits.
+- `quotas`: Microsoft, software and total byte limits. Microsoft fills
+  are admitted with in-flight reservations against `microsoft_bytes`,
+  further limited so Microsoft + software stay within `total_bytes`;
+  over-quota fills stream uncached and LRU pruning makes room. A single
+  software installer larger than `software_bytes` is refused (507);
+  manually placed software files are never deleted by enforcement, the
+  panel flags the repository over-quota instead.
 - `background_downloads`: reserved limits for the future downloader. They do
   not throttle client cache reads.
 
@@ -42,7 +53,10 @@ the public internet.
 - `[nightly]`: `enabled`, local `time` (`HH:MM`), explicit allowlisted
   Microsoft HTTP `prefetch_urls` (empty by default), `refresh_recent` +
   `refresh_limit`, `verify_all`, `prune_to_quota`,
-  `cleanup_tmp_after_hours`, `cleanup_quarantine_after_days`. It cannot
+  `cleanup_tmp_after_hours`, `cleanup_quarantine_after_days`. A run
+  missed while the VM was off catches up later that day; the date is
+  marked done only after a successful run (failures retry after an
+  hour), and pausing/stopping the cache stops later phases. It cannot
   discover future KB/driver URLs; see the monitoring doc.
 - Settings saved from the panel rewrite this file atomically without
   comments. The service user owns the file (`0600`) because it may contain

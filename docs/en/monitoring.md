@@ -36,12 +36,17 @@ curl http://<cache-vm-ip>:8080/status
   health-check polling are not counted as cache use.
 - **HIT / MISS / hit rate:** HIT bytes came from the local cache. MISS means an
   allowlisted Microsoft request had to go upstream; `MISS-STORED` also saved
-  the object or Range chunk for later.
+  the object or Range chunk for later. HEAD requests, upstream 4xx/5xx
+  answers and 416 range errors are counted separately
+  (`head_requests`, `upstream_error_requests`, `range_error_requests`)
+  and never pollute the hit rate or the byte totals as downloads.
 - **Served from cache:** bytes sent to clients from stored Microsoft objects.
   This is also the estimated internet saving, because those bytes did not need
   to be downloaded again.
-- **Fetched from internet:** bytes sent to clients after an upstream fetch,
-  including pass-through traffic.
+- **Fetched from internet:** bytes downloaded from upstream, including
+  pass-through traffic and nightly prefetch downloads
+  (`prefetch_bytes_from_upstream`; prefetch is not a client request and
+  does not count in total requests).
 - **Pass-through / rejected / errors:** unknown hosts forwarded without
   caching, requests refused by policy, and upstream/proxy failures.
 - **Stored in cache:** current Microsoft object bytes and object count on disk,
@@ -168,8 +173,12 @@ At the configured local time (default 03:00) Cache-Meshy prefetches the
 explicit allowlisted Microsoft HTTP URLs in `nightly.prefetch_urls`,
 revalidates recent objects with HEAD (stale ones are removed so the next
 client refetches), verifies SHA-256 for all objects, prunes LRU to quota,
-and cleans stale `tmp/` and old `quarantine/` files. The panel shows
-last/next run and the result, with a **Run now** button.
+and cleans stale `tmp/` and old `quarantine/` files. A run missed while
+the VM was off catches up when it returns that day; only a successful
+run marks the date done (a failed run retries after an hour), and
+pausing/stopping the cache stops the remaining phases. Prefetch
+outcomes are reported as stored / already-cached / not-stored / errors.
+The panel shows last/next run and the result, with a **Run now** button.
 
 Honest limit: a Linux cache cannot run the Windows Update client or know
 each PC's future KB/driver payload URLs. Those are still filled by the
@@ -184,6 +193,10 @@ with its date and notes, and **Check for updates** / **Update now**
 buttons. Checking happens once when the panel loads (cached for an hour
 server-side; disable with `updates.check_on_panel_load`) and on demand.
 Updating downloads only this repository's release asset for the machine
-architecture, verifies SHA-256 against the release `SHA256SUMS`, and
-restarts into the new version; the previous binary stays as
-`/var/lib/cache-meshy/bin/cache-meshy.prev`.
+architecture, verifies SHA-256 against the release `SHA256SUMS`,
+validates the new binary against the real config, drains in-flight
+proxy transfers, and restarts into the new version; the previous binary
+stays as `/var/lib/cache-meshy/bin/cache-meshy.prev`. The new version
+health-checks itself after the restart and rolls back automatically if
+it cannot serve. The root-owned CLI copy `/usr/local/bin/cache-meshy`
+is not changed by panel updates; rerun the installer to refresh it.
