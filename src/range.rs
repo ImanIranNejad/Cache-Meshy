@@ -14,6 +14,16 @@ impl ByteRange {
     }
 }
 
+/// A multi-range request (`bytes=0-1,3-4`) asks for a multipart
+/// response. Callers ignore the Range header and answer 200 with the
+/// full body, which HTTP allows, instead of serving one wrong range.
+pub fn is_multi_range(header: &str) -> bool {
+    header
+        .trim()
+        .strip_prefix("bytes=")
+        .is_some_and(|value| value.contains(','))
+}
+
 pub fn parse_range(header: &str, total: u64) -> Result<Option<ByteRange>, String> {
     let Some(value) = header.trim().strip_prefix("bytes=") else {
         return Err("only byte ranges are supported".to_owned());
@@ -98,6 +108,9 @@ mod tests {
         assert_eq!(parse_range("bytes=-3", 10).unwrap().unwrap().start, 7);
         assert!(parse_range("bytes=10-", 10).is_err());
         assert!(parse_range("bytes=0-1,3-4", 10).is_err());
+        assert!(is_multi_range("bytes=0-1,3-4"));
+        assert!(!is_multi_range("bytes=0-1"));
+        assert!(!is_multi_range("items=0-1,3-4"));
     }
 
     #[test]

@@ -232,7 +232,7 @@ impl Metrics {
                 counters.bytes_from_upstream += event.bytes_sent;
             }
             "REJECTED" => counters.rejected_requests += 1,
-            "ERROR" => counters.error_requests += 1,
+            "ERROR" | "ERROR-PARTIAL" => counters.error_requests += 1,
             "SOFTWARE" => {
                 counters.software_downloads += 1;
                 counters.software_bytes_served += event.bytes_sent;

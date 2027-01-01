@@ -4,6 +4,40 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.3
+
+### Fixed
+- Proxy self-recursion: requests that would fetch from this cache itself
+  (loopback/own address on a listen port, or carrying this cache's `Via`
+  hop marker, which upstream requests now send) are rejected with 508
+  instead of looping, including unknown-host pass-through.
+- Management CSRF: state-changing API calls now require a custom
+  `X-Cache-Meshy-Request` header and `Content-Type: application/json`,
+  and a present `Origin` must match `Host`. The panel sends the header.
+- A set management token no longer locks the user out of the panel page
+  itself: the static panel HTML is served without a token so it can
+  prompt for one; metrics, control API and software downloads stay
+  protected.
+- Request and upstream response headers are read with a per-line limit,
+  a total size cap and an overall deadline on both listeners, so a
+  slow or endless header cannot grow memory or hold a thread forever.
+- The config file (which can hold the management token) is written
+  `0600` and fsynced including its directory; the systemd unit sets
+  `UMask=0077`.
+- Errors after response headers were sent no longer append a second
+  `502` response; they are logged as `ERROR-PARTIAL` with the bytes
+  actually sent. A cache commit failure after delivery is non-fatal.
+- Encoded upstream bodies keep their `Content-Encoding` header, and a
+  chunked response no longer forwards a conflicting `Content-Length`
+  (the dechunked body is framed by connection close). No-body statuses
+  (1xx/204/304) no longer wait for a body.
+- A full disk or other temp-file failure while filling the cache no
+  longer fails the client request: the body keeps streaming uncached.
+- Multi-range requests are answered `200` with the full body (Range
+  ignored, as HTTP allows) instead of one wrong range or a `416`.
+- A non-80 port in the request target or `Host` header is rejected
+  instead of silently fetching port 80.
+
 ## 0.5.2
 
 ### Fixed

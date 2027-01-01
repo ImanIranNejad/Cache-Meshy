@@ -26,6 +26,7 @@ test -f "$TMP/root/etc/cache-meshy/software.toml"
 test -f "$TMP/root/etc/systemd/system/cache-meshy.service"
 grep -q '^setup_completed = false$' "$TMP/root/etc/cache-meshy/config.toml"
 grep -q '^Restart=always$' "$TMP/root/etc/systemd/system/cache-meshy.service"
+grep -q '^UMask=0077$' "$TMP/root/etc/systemd/system/cache-meshy.service"
 
 printf '\n# operator change\n' >>"$TMP/root/etc/cache-meshy/config.toml"
 printf '\n# operator catalog\n' >>"$TMP/root/etc/cache-meshy/software.toml"

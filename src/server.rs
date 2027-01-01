@@ -1,4 +1,4 @@
-use crate::allowlist::{is_allowed, normalize_host};
+use crate::allowlist::{is_allowed, parse_authority};
 use crate::cache_key::{canonical_host, redacted_path_and_query, CacheKey};
 use crate::config::{parse_prefetch_url, parse_time_of_day, Config, UnknownHostPolicy};
 use crate::disk::{dir_size_bounded, file_size, filesystem_for};
@@ -6,14 +6,14 @@ use crate::maintenance::{is_due, local_clock, next_run_label, NightlyStatus};
 use crate::metrics::{ActivityEvent, Metrics};
 use crate::observation::{Observation, ObservationLog};
 use crate::panel::PANEL_HTML;
-use crate::range::{parse_content_range, parse_range};
+use crate::range::{is_multi_range, parse_content_range, parse_range};
 use crate::software::{version_path, Catalog};
 use crate::store::{now, ObjectMeta, Store, VerifyStatus};
 use crate::update::{apply_update, check_latest, current_version, ReleaseInfo};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::io::{self, BufRead, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -277,33 +277,185 @@ impl Request {
     }
 }
 
-fn read_request(stream: &TcpStream, allow_body: bool) -> io::Result<Option<Request>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut first = String::new();
-    if reader.read_line(&mut first)? == 0 {
-        return Ok(None);
+const MAX_HEADER_LINE: usize = 8192;
+const MAX_HEADER_TOTAL: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 128;
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+/// Hop marker sent in the upstream `Via` header. A request arriving
+/// with it has already passed through this cache, so fetching it again
+/// would loop forever (router steering that includes the cache itself,
+/// a target resolving to our own address, ...).
+const VIA_MARKER: &str = "cache-meshy";
+/// Custom header the panel sends on every API call. A cross-site form
+/// or simple request cannot set it without a CORS preflight, which
+/// this server never approves, so requiring it blocks CSRF.
+const CSRF_HEADER: &str = "x-cache-meshy-request";
+
+/// Buffered socket reader that enforces an overall deadline while a
+/// header block is read: every underlying read gets only the time
+/// remaining, so a slow-drip header cannot hold a thread past the
+/// deadline one byte at a time. The deadline is cleared before a
+/// long body transfer.
+struct DeadlineReader {
+    stream: TcpStream,
+    buffer: [u8; 8192],
+    pos: usize,
+    end: usize,
+    deadline: Option<Instant>,
+}
+
+impl DeadlineReader {
+    fn new(stream: TcpStream, deadline: Instant) -> Self {
+        Self {
+            stream,
+            buffer: [0_u8; 8192],
+            pos: 0,
+            end: 0,
+            deadline: Some(deadline),
+        }
     }
-    if first.len() > 8192 {
-        return Err(invalid("request line too long"));
+
+    fn clear_deadline(&mut self, timeout: Duration) -> io::Result<()> {
+        self.deadline = None;
+        self.stream.set_read_timeout(Some(timeout))
+    }
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let count = {
+            let available = self.fill_buf()?;
+            let count = available.len().min(out.len());
+            out[..count].copy_from_slice(&available[..count]);
+            count
+        };
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl BufRead for DeadlineReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.end {
+            if let Some(deadline) = self.deadline {
+                let remaining =
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::TimedOut, "header read deadline exceeded")
+                        })?;
+                self.stream.set_read_timeout(Some(remaining))?;
+            }
+            self.end = self.stream.read(&mut self.buffer)?;
+            self.pos = 0;
+        }
+        Ok(&self.buffer[self.pos..self.end])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.pos = (self.pos + amount).min(self.end);
+    }
+}
+
+/// Read one header line with a hard length cap. `take` stops the read
+/// at the cap instead of buffering an endless line in memory first and
+/// checking its length afterwards.
+fn read_line_limited(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    limit: usize,
+) -> io::Result<usize> {
+    line.clear();
+    let read = reader.by_ref().take(limit as u64 + 1).read_line(line)?;
+    if line.len() > limit {
+        return Err(invalid("header line too long"));
+    }
+    Ok(read)
+}
+
+/// An upstream fetch failure. `partial` is set when response headers
+/// (and possibly part of the body) already reached the client: the
+/// caller must not append a second error response then, only log
+/// ERROR-PARTIAL with the bytes actually sent.
+struct FetchFailure {
+    error: io::Error,
+    status: u16,
+    partial: Option<(u16, u64)>,
+}
+
+impl From<io::Error> for FetchFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            status: 502,
+            partial: None,
+        }
+    }
+}
+
+impl FetchFailure {
+    fn loop_detected(message: &str) -> Self {
+        Self {
+            error: invalid(message),
+            status: 508,
+            partial: None,
+        }
+    }
+
+    fn partial(error: io::Error, status: u16, sent: u64) -> Self {
+        Self {
+            error,
+            status,
+            partial: Some((status, sent)),
+        }
+    }
+}
+
+fn read_request(stream: &TcpStream, allow_body: bool) -> io::Result<Option<Request>> {
+    let mut reader = DeadlineReader::new(stream.try_clone()?, Instant::now() + HEADER_DEADLINE);
+    let mut first = String::new();
+    if read_line_limited(&mut reader, &mut first, MAX_HEADER_LINE)? == 0 {
+        return Ok(None);
     }
     let parts: Vec<&str> = first.split_whitespace().collect();
     if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") {
         return Err(invalid("invalid HTTP request line"));
     }
     let mut headers = HashMap::new();
+    let mut total = first.len();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let read = read_line_limited(&mut reader, &mut line, MAX_HEADER_LINE)?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if line.len() > 8192 || headers.len() > 128 {
+        total += line.len();
+        if total > MAX_HEADER_TOTAL || headers.len() >= MAX_HEADER_COUNT {
             return Err(invalid("request headers too large"));
         }
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| invalid("invalid HTTP header"))?;
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_owned();
+        // Header values are echoed upstream (Via, Range, User-Agent);
+        // a bare CR or other control would be header injection there.
+        if name.is_empty()
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            || value.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return Err(invalid("invalid HTTP header"));
+        }
+        // Conflicting duplicate Content-Length headers are a classic
+        // request-smuggling shape; never guess which one wins.
+        if name == "content-length" {
+            if let Some(existing) = headers.get(&name) {
+                if *existing != value {
+                    return Err(invalid("conflicting Content-Length headers"));
+                }
+            }
+        }
+        headers.insert(name, value);
     }
     if headers.contains_key("transfer-encoding") {
         return Err(invalid("chunked request bodies are not supported"));
@@ -375,18 +527,12 @@ fn handle_management(
     if path == "/healthz" && (request.method == "GET" || request.method == "HEAD") {
         return send_text(stream, 200, "OK", "ok\n", &[]).map(|_| ());
     }
-    if !authorized(state, request) {
-        return send_text(
-            stream,
-            401,
-            "Unauthorized",
-            "management token required\n",
-            &[("WWW-Authenticate", "Bearer")],
-        )
-        .map(|_| ());
-    }
-    match (request.method.as_str(), path) {
-        ("GET" | "HEAD", "/" | "/panel") => send_bytes(
+    // The static panel page holds no data and must load without a token
+    // so it can prompt for one; otherwise setting a token locks the
+    // user out of the only place that asks for it. Every API and the
+    // software downloads below stay token-protected.
+    if (path == "/" || path == "/panel") && (request.method == "GET" || request.method == "HEAD") {
+        return send_bytes(
             stream,
             200,
             "OK",
@@ -402,7 +548,22 @@ fn handle_management(
             ],
             request.method == "HEAD",
         )
-        .map(|_| ()),
+        .map(|_| ());
+    }
+    if !authorized(state, request) {
+        return send_text(
+            stream,
+            401,
+            "Unauthorized",
+            "management token required\n",
+            &[("WWW-Authenticate", "Bearer")],
+        )
+        .map(|_| ());
+    }
+    if let Err(message) = management_request_allowed(request) {
+        return send_json_error(stream, 403, message);
+    }
+    match (request.method.as_str(), path) {
         ("GET" | "HEAD", "/status" | "/api/metrics") => {
             send_json(stream, 200, &metrics_json(state), request.method == "HEAD")
         }
@@ -600,12 +761,12 @@ fn handle_management(
                 false,
             )
         }
-        _ if path.starts_with("/software/") && (request.method == "GET" || request.method == "HEAD") => {
+        _ if path.starts_with("/software/")
+            && (request.method == "GET" || request.method == "HEAD") =>
+        {
             serve_software(stream, state, request, path)
         }
-        _ if path.starts_with("/api/cache/") => {
-            handle_cache_object(stream, state, request, path)
-        }
+        _ if path.starts_with("/api/cache/") => handle_cache_object(stream, state, request, path),
         _ => send_json_error(stream, 404, "not found"),
     }
 }
@@ -1177,7 +1338,9 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool
         config.background_downloads.max_bytes_per_second,
         // Prefetch downloads from the internet but serves no client PC.
         false,
-    )?;
+        None,
+    )
+    .map_err(|failure| failure.error)?;
     Ok(stored)
 }
 
@@ -1191,6 +1354,7 @@ fn head_upstream(
     let connect_host = config.upstream_connect_host.as_deref().unwrap_or(host);
     let addresses: Vec<_> = (connect_host, config.upstream_port)
         .to_socket_addrs()?
+        .filter(|address| !is_self_address(address, config, None))
         .collect();
     let mut last_error = None;
     let mut upstream = None;
@@ -1211,11 +1375,11 @@ fn head_upstream(
     upstream.set_write_timeout(Some(timeout))?;
     upstream.write_all(
         format!(
-            "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nVia: 1.1 {VIA_MARKER}\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     )?;
-    let mut reader = BufReader::new(upstream);
+    let mut reader = DeadlineReader::new(upstream, Instant::now() + timeout);
     let (status, _reason, headers) = read_response_head(&mut reader)?;
     Ok((status, headers))
 }
@@ -1318,8 +1482,11 @@ fn send_json(
         202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
         _ => "OK",
     };
     send_bytes(
@@ -1402,6 +1569,49 @@ fn authorized(state: &AppState, request: &Request) -> bool {
             .header("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
             == Some(expected)
+}
+
+/// CSRF gate for the management API. State-changing calls must carry
+/// the panel's custom header and a JSON content type (neither can be
+/// produced by a cross-site form or simple request), and a present
+/// `Origin` must match `Host` on every API call.
+fn management_request_allowed(request: &Request) -> Result<(), &'static str> {
+    if let Some(origin) = request.header("origin") {
+        if !origin_matches_host(origin, request.header("host")) {
+            return Err("cross-origin management request rejected");
+        }
+    }
+    let state_changing = matches!(request.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    if state_changing {
+        match request.header(CSRF_HEADER) {
+            Some(value) if !value.trim().is_empty() => {}
+            _ => return Err("missing X-Cache-Meshy-Request header"),
+        }
+        let json = request.header("content-type").is_some_and(|value| {
+            value
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        });
+        if !json {
+            return Err("Content-Type must be application/json");
+        }
+    }
+    Ok(())
+}
+
+fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = authority.split('/').next().unwrap_or("");
+    !authority.is_empty() && !authority.contains('@') && authority.eq_ignore_ascii_case(host.trim())
 }
 
 fn metrics_json(state: &AppState) -> serde_json::Value {
@@ -1657,7 +1867,7 @@ fn serve_software(
         )
         .map(|_| ());
     }
-    let sent = serve_file(
+    let (status, sent, result) = serve_file(
         stream,
         &state.metrics,
         &file_path,
@@ -1666,18 +1876,33 @@ fn serve_software(
         request.method == "HEAD",
         "application/octet-stream",
         "SOFTWARE",
-    )?;
+    );
+    if status == 0 {
+        // The file could not be opened; nothing was sent yet.
+        record_software(state, stream, request, path, "SOFTWARE-ERROR", 500, 0);
+        return send_text(
+            stream,
+            500,
+            "Internal Server Error",
+            "cannot read file\n",
+            &[],
+        )
+        .map(|_| ());
+    }
+    // Headers are already on the wire: a mid-body failure is logged
+    // with the bytes actually sent, never answered with a second
+    // error response appended to the partial body.
     record_software(
         state,
         stream,
         request,
         path,
-        "SOFTWARE",
-        if request.header("range").is_some() {
-            206
+        if result.is_ok() {
+            "SOFTWARE"
         } else {
-            200
+            "SOFTWARE-ERROR"
         },
+        status,
         sent,
     );
     Ok(())
@@ -1710,12 +1935,17 @@ fn record_software(
     );
 }
 
-fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> io::Result<()> {
+fn handle_proxy(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    request: &Request,
+) -> io::Result<()> {
     let config = state.config();
     let client = stream
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_owned());
+    let own_addr = stream.local_addr().ok();
     let (host, path) = match parse_proxy_target(request) {
         Ok(value) => value,
         Err(error) => {
@@ -1746,6 +1976,27 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         return Ok(());
     }
     let candidate = is_allowed(&config.microsoft_hosts, &host);
+    // Loop guard, applied to pass-through exactly like cached hosts:
+    // a request that already passed through this cache (Via marker),
+    // or one aimed at this machine's own proxy/management address,
+    // must never be fetched again or it recurses until threads run out.
+    if request
+        .header("via")
+        .is_some_and(|via| via.to_ascii_lowercase().contains(VIA_MARKER))
+        || is_self_target(&host, &config, own_addr)
+    {
+        let sent = send_text(
+            stream,
+            508,
+            "Loop Detected",
+            "request would loop through this cache\n",
+            &[],
+        )?;
+        log(
+            state, &client, request, &host, &path, candidate, "REJECTED", 508, sent,
+        );
+        return Ok(());
+    }
     if !candidate && config.unknown_host_policy == UnknownHostPolicy::Reject {
         let sent = send_text(stream, 403, "Forbidden", "host is not allowlisted\n", &[])?;
         log(
@@ -1759,10 +2010,25 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
     // Paused caching is a full bypass for allowlisted hosts too: no HIT
     // is served and nothing new is stored; traffic passes upstream.
     let caching_active = candidate && !state.cache_paused();
+    // A multi-range request is answered 200 with the full body (Range
+    // ignored), so it behaves exactly like a plain GET here.
+    let range_header = request
+        .header("range")
+        .filter(|range| !is_multi_range(range));
     if caching_active && request.method == "GET" {
-        if let Some((status, sent)) = try_serve_cached(stream, state, request, &key, &legacy_key)? {
+        if let Some((status, sent, partial)) =
+            try_serve_cached(stream, state, request, &key, &legacy_key)?
+        {
             log(
-                state, &client, request, &host, &path, true, "HIT", status, sent,
+                state,
+                &client,
+                request,
+                &host,
+                &path,
+                true,
+                if partial { "ERROR-PARTIAL" } else { "HIT" },
+                status,
+                sent,
             );
             return Ok(());
         }
@@ -1773,7 +2039,7 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
     // bytes again. Distinct Delivery Optimization ranges use distinct
     // locks, so parallel chunk downloads never serialize on each other.
     let fill_lock = if caching_active && request.method == "GET" {
-        let lock_key = match request.header("range") {
+        let lock_key = match range_header {
             Some(range) => CacheKey(format!("{}:{range}", key.as_str())),
             None => key.clone(),
         };
@@ -1785,9 +2051,19 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
     if caching_active && request.method == "GET" {
-        if let Some((status, sent)) = try_serve_cached(stream, state, request, &key, &legacy_key)? {
+        if let Some((status, sent, partial)) =
+            try_serve_cached(stream, state, request, &key, &legacy_key)?
+        {
             log(
-                state, &client, request, &host, &path, true, "HIT", status, sent,
+                state,
+                &client,
+                request,
+                &host,
+                &path,
+                true,
+                if partial { "ERROR-PARTIAL" } else { "HIT" },
+                status,
+                sent,
             );
             return Ok(());
         }
@@ -1802,6 +2078,7 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         caching_active.then_some(&key),
         0,
         true,
+        own_addr,
     ) {
         Ok((status, sent, cached)) => {
             log(
@@ -1823,29 +2100,71 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
             );
             Ok(())
         }
-        Err(error) => {
-            let sent = send_text(
-                stream,
-                502,
-                "Bad Gateway",
-                &format!("upstream fetch failed: {error}\n"),
-                &[],
-            )?;
-            log(
-                state, &client, request, &host, &path, candidate, "ERROR", 502, sent,
-            );
-            Ok(())
-        }
+        Err(failure) => match failure.partial {
+            // Headers (and part of the body) already reached the
+            // client. Appending a 502 would corrupt the response;
+            // close and log what was actually sent instead.
+            Some((status, sent)) => {
+                eprintln!(
+                    "upstream fetch failed mid-response for {host}{path}: {}",
+                    failure.error
+                );
+                log(
+                    state,
+                    &client,
+                    request,
+                    &host,
+                    &path,
+                    candidate,
+                    "ERROR-PARTIAL",
+                    status,
+                    sent,
+                );
+                Ok(())
+            }
+            None => {
+                let reason = if failure.status == 508 {
+                    "Loop Detected"
+                } else {
+                    "Bad Gateway"
+                };
+                let sent = send_text(
+                    stream,
+                    failure.status,
+                    reason,
+                    &format!("upstream fetch failed: {}\n", failure.error),
+                    &[],
+                )?;
+                log(
+                    state,
+                    &client,
+                    request,
+                    &host,
+                    &path,
+                    candidate,
+                    if failure.status == 508 {
+                        "REJECTED"
+                    } else {
+                        "ERROR"
+                    },
+                    failure.status,
+                    sent,
+                );
+                Ok(())
+            }
+        },
     }
 }
 
+/// Returns (status, bytes sent, failed-after-headers) when a cached
+/// response was served.
 fn try_serve_cached(
     stream: &mut TcpStream,
     state: &AppState,
     request: &Request,
     key: &CacheKey,
     legacy_key: &CacheKey,
-) -> io::Result<Option<(u16, u64)>> {
+) -> io::Result<Option<(u16, u64, bool)>> {
     // Canonical key first, then pre-0.4.1 legacy keys so complete
     // objects stored under a host variant / signed query keep serving.
     let mut candidates = vec![key.clone(), legacy_key.clone()];
@@ -1854,6 +2173,10 @@ fn try_serve_cached(
             candidates.push(indexed);
         }
     }
+    // Multi-range: ignore Range and serve the full object with 200.
+    let range_header = request
+        .header("range")
+        .filter(|range| !is_multi_range(range));
     for candidate_key in &candidates {
         let Some(meta) = state.store.peek_meta(candidate_key)? else {
             if candidate_key != key {
@@ -1885,7 +2208,7 @@ fn try_serve_cached(
             .ok()
             .flatten()
             .unwrap_or(meta);
-        let range = match request.header("range") {
+        let range = match range_header {
             Some(header) => match parse_range(header, meta.length) {
                 Ok(range) => range,
                 // Unsatisfiable/malformed: let upstream answer, unless
@@ -1911,24 +2234,19 @@ fn try_serve_cached(
             continue;
         };
         let _ = state.store.touch(&effective_key);
-        let status = if request.header("range").is_some() {
-            206
-        } else {
-            200
-        };
-        let sent = serve_open_file(
+        let (status, sent, result) = serve_open_file(
             stream,
             &state.metrics,
             file,
             meta.length,
-            request.header("range"),
+            range_header,
             false,
             meta.content_type
                 .as_deref()
                 .unwrap_or("application/octet-stream"),
             "HIT",
-        )?;
-        return Ok(Some((status, sent)));
+        );
+        return Ok(Some((status, sent, result.is_err())));
     }
     Ok(None)
 }
@@ -1967,19 +2285,23 @@ fn legacy_index_forget(state: &AppState, canonical: &CacheKey) {
 
 fn parse_proxy_target(request: &Request) -> Result<(String, String), String> {
     if let Some(rest) = request.target.strip_prefix("http://") {
-        let (host, path) = match rest.split_once('/') {
-            Some((host, path)) => (host, format!("/{path}")),
-            None => (rest, "/".to_owned()),
+        let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        let path = if tail.is_empty() {
+            "/".to_owned()
+        } else if let Some(query) = tail.strip_prefix('?') {
+            format!("/?{query}")
+        } else {
+            tail.to_owned()
         };
-        if host.is_empty() {
-            return Err("missing upstream host".to_owned());
-        }
-        return Ok((normalize_host(host), path));
+        // Rejects userinfo and any port other than 80 instead of
+        // silently fetching port 80 for another service.
+        return Ok((parse_authority(authority)?, path));
     }
     if request.target.starts_with("https://") || request.method == "CONNECT" {
         return Err("HTTPS interception is not supported".to_owned());
     }
-    let host = request
+    let authority = request
         .header("host")
         .ok_or_else(|| "missing Host header".to_owned())?;
     let path = if request.target.starts_with('/') {
@@ -1987,7 +2309,44 @@ fn parse_proxy_target(request: &Request) -> Result<(String, String), String> {
     } else {
         format!("/{}", request.target)
     };
-    Ok((normalize_host(host), path))
+    Ok((parse_authority(authority)?, path))
+}
+
+/// True when connecting to `address` would reach one of this process's
+/// own listeners: the port is a listen port and the IP is loopback,
+/// unspecified, a configured listen address, or the local address the
+/// client connected to. Fetching it would recurse into ourselves.
+fn is_self_address(address: &SocketAddr, config: &Config, own_addr: Option<SocketAddr>) -> bool {
+    if address.port() != config.proxy_listen.port()
+        && address.port() != config.management_listen.port()
+    {
+        return false;
+    }
+    let ip = address.ip();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip == config.proxy_listen.ip()
+        || ip == config.management_listen.ip()
+        || own_addr.is_some_and(|own| own.ip() == ip)
+}
+
+/// Host-level loop check before DNS: a literal loopback/own IP (or
+/// `localhost`) fetched on a listen port is this cache itself. Names
+/// that merely resolve to us are filtered again after resolution in
+/// fetch_upstream, and the Via marker catches any remaining path.
+fn is_self_target(host: &str, config: &Config, own_addr: Option<SocketAddr>) -> bool {
+    if config.upstream_port != config.proxy_listen.port()
+        && config.upstream_port != config.management_listen.port()
+    {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => is_self_address(&SocketAddr::new(ip, config.upstream_port), config, own_addr),
+        Err(_) => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2000,15 +2359,27 @@ fn fetch_upstream(
     cache_key: Option<&CacheKey>,
     max_bytes_per_second: u64,
     serve_to_client: bool,
-) -> io::Result<(u16, u64, bool)> {
+    own_addr: Option<SocketAddr>,
+) -> Result<(u16, u64, bool), FetchFailure> {
     let config = state.config();
     let timeout = Duration::from_secs(config.upstream_timeout_seconds);
     let connect_host = config.upstream_connect_host.as_deref().unwrap_or(host);
-    let addresses: Vec<_> = (connect_host, config.upstream_port)
+    let resolved: Vec<_> = (connect_host, config.upstream_port)
         .to_socket_addrs()?
         .collect();
+    if resolved.is_empty() {
+        return Err(invalid("upstream host did not resolve").into());
+    }
+    // Never connect back into our own listeners, whatever DNS says:
+    // that is the recursion that unknown-host pass-through must not do.
+    let addresses: Vec<_> = resolved
+        .into_iter()
+        .filter(|address| !is_self_address(address, &config, own_addr))
+        .collect();
     if addresses.is_empty() {
-        return Err(invalid("upstream host did not resolve"));
+        return Err(FetchFailure::loop_detected(
+            "upstream target resolves to this cache itself",
+        ));
     }
     // Microsoft CDN names answer with both A and AAAA records. On an
     // IPv4-only LAN the first address may be unreachable IPv6, so try
@@ -2026,7 +2397,7 @@ fn fetch_upstream(
     }
     let mut upstream = match upstream {
         Some(stream) => stream,
-        None => return Err(last_error.expect("at least one address was tried")),
+        None => return Err(last_error.expect("at least one address was tried").into()),
     };
     upstream.set_read_timeout(Some(timeout))?;
     upstream.set_write_timeout(Some(timeout))?;
@@ -2035,7 +2406,18 @@ fn fetch_upstream(
         "{} {} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         request.method, path, host
     );
-    if let Some(range) = request.header("range") {
+    // Hop marker: if this request ever comes back to us (steering
+    // includes the cache, target resolves to our address), the Via
+    // check in handle_proxy rejects it instead of looping.
+    match request.header("via") {
+        Some(via) if !via.trim().is_empty() => {
+            outgoing.push_str(&format!("Via: {}, 1.1 {VIA_MARKER}\r\n", via.trim()))
+        }
+        _ => outgoing.push_str(&format!("Via: 1.1 {VIA_MARKER}\r\n")),
+    }
+    // Multi-range is answered with the full body: do not forward it,
+    // or upstream may reply with a multipart response we cannot store.
+    if let Some(range) = request.header("range").filter(|r| !is_multi_range(r)) {
         outgoing.push_str(&format!("Range: {range}\r\n"));
     }
     if let Some(user_agent) = request.header("user-agent") {
@@ -2044,33 +2426,48 @@ fn fetch_upstream(
     outgoing.push_str("\r\n");
     upstream.write_all(outgoing.as_bytes())?;
 
-    let mut reader = BufReader::new(upstream);
+    let mut reader = DeadlineReader::new(upstream, Instant::now() + timeout);
     let (status, reason, headers) = read_response_head(&mut reader)?;
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<u64>().ok());
+    // The body may legitimately take far longer than the head deadline.
+    reader.clear_deadline(timeout)?;
+    let content_length = match headers.get("content-length") {
+        Some(value) => Some(
+            value
+                .parse::<u64>()
+                .map_err(|_| invalid("invalid upstream Content-Length"))?,
+        ),
+        None => None,
+    };
     let chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let encoded = headers
         .get("content-encoding")
         .is_some_and(|v| !v.eq_ignore_ascii_case("identity"));
+    // 1xx, 204 and 304 never carry a body, whatever Content-Length
+    // claims; waiting for one would hang until the upstream closes.
+    let body_allowed =
+        request.method != "HEAD" && !(100..200).contains(&status) && status != 204 && status != 304;
 
     // Store complete 200 bodies, and 206 Delivery Optimization chunks
     // into the sparse object. An upstream that ignores Range and
-    // answers 200 stores the complete object as before.
+    // answers 200 stores the complete object as before. Encoded bodies
+    // are forwarded with their Content-Encoding but never stored: the
+    // cache key does not distinguish encodings.
     let content_range = headers
         .get("content-range")
         .and_then(|value| parse_content_range(value));
     let store_full = cache_key.is_some()
         && request.method == "GET"
         && status == 200
+        && body_allowed
         && content_length.is_some()
         && !encoded
         && content_length.unwrap_or(0) <= config.quotas.microsoft_bytes;
     let store_chunk = cache_key.is_some()
         && request.method == "GET"
         && status == 206
+        && body_allowed
         && !encoded
         && content_range.is_some_and(|(range, total)| {
             total <= config.quotas.microsoft_bytes
@@ -2080,14 +2477,27 @@ fn fetch_upstream(
     let mut temp_file = None;
     let mut temp_path = None;
     if can_store {
-        let path = state.store.temp_path(cache_key.expect("checked"))?;
-        temp_file = Some(File::create(&path)?);
-        temp_path = Some(path);
+        // A full disk or unwritable cache dir must not fail the client
+        // request: stream the body uncached instead.
+        match state
+            .store
+            .temp_path(cache_key.expect("checked"))
+            .and_then(|path| File::create(&path).map(|file| (path, file)))
+        {
+            Ok((path, file)) => {
+                temp_path = Some(path);
+                temp_file = Some(file);
+            }
+            Err(error) => {
+                eprintln!("cannot create cache temp file, streaming uncached: {error}");
+            }
+        }
     }
 
     let mut response_head = format!("HTTP/1.1 {status} {reason}\r\n");
     for name in [
         "content-type",
+        "content-encoding",
         "etag",
         "last-modified",
         "content-range",
@@ -2101,8 +2511,14 @@ fn fetch_upstream(
             response_head.push_str(&format!("{}: {}\r\n", title_case(name), value));
         }
     }
+    // Framing: a chunked upstream body is dechunked while streaming,
+    // so its Content-Length (if any) describes different bytes and
+    // must not be forwarded; the body is framed by connection close.
+    // HEAD keeps the length a GET would have returned.
     if let Some(length) = content_length {
-        response_head.push_str(&format!("Content-Length: {length}\r\n"));
+        if request.method == "HEAD" || (body_allowed && !chunked) {
+            response_head.push_str(&format!("Content-Length: {length}\r\n"));
+        }
     }
     response_head.push_str(&format!(
         "X-Cache: {}\r\nConnection: close\r\n\r\n",
@@ -2112,7 +2528,13 @@ fn fetch_upstream(
             "PASSTHROUGH"
         }
     ));
-    client.write_all(response_head.as_bytes())?;
+    if let Err(error) = client.write_all(response_head.as_bytes()) {
+        drop(temp_file.take());
+        if let Some(path) = &temp_path {
+            let _ = fs::remove_file(path);
+        }
+        return Err(FetchFailure::partial(error, status, 0));
+    }
 
     // MISS fill and pass-through both download from the internet and serve
     // the client at the same time; prefetch only downloads.
@@ -2121,13 +2543,13 @@ fn fetch_upstream(
         count_internet: true,
         count_client: serve_to_client,
     };
-    let copy_result = if request.method == "HEAD" {
-        Ok(0)
+    let (sent, copy_result) = if !body_allowed {
+        (0, Ok(()))
     } else if chunked {
         copy_chunked(
             &mut reader,
             client,
-            temp_file.as_mut(),
+            &mut temp_file,
             max_bytes_per_second,
             live,
         )
@@ -2135,7 +2557,7 @@ fn fetch_upstream(
         copy_exact(
             &mut reader,
             client,
-            temp_file.as_mut(),
+            &mut temp_file,
             length,
             max_bytes_per_second,
             live,
@@ -2144,22 +2566,21 @@ fn fetch_upstream(
         copy_to_eof(
             &mut reader,
             client,
-            temp_file.as_mut(),
+            &mut temp_file,
             max_bytes_per_second,
             live,
         )
     };
-    let sent = match copy_result {
-        Ok(sent) => sent,
-        Err(error) => {
-            // Never leave a partial .part behind to be mistaken for data.
-            drop(temp_file.take());
-            if let Some(path) = &temp_path {
-                let _ = fs::remove_file(path);
-            }
-            return Err(error);
+    if let Err(error) = copy_result {
+        // Headers already reached the client: report a partial failure
+        // so the caller closes and logs instead of appending a 502.
+        // Never leave a partial .part behind to be mistaken for data.
+        drop(temp_file.take());
+        if let Some(path) = &temp_path {
+            let _ = fs::remove_file(path);
         }
-    };
+        return Err(FetchFailure::partial(error, status, sent));
+    }
 
     let mut stored = false;
     if let (Some(key), Some(temp_path)) = (cache_key, temp_path) {
@@ -2180,41 +2601,57 @@ fn fetch_upstream(
             complete: true,
             intervals: Vec::new(),
         };
-        if store_full && Some(sent) == content_length {
-            if let Some(file) = temp_file.take() {
+        // The client already has the full body. A commit failure now
+        // (disk full, rename race) only loses the cache entry; it must
+        // never turn a delivered response into an error.
+        let commit = (|| -> io::Result<bool> {
+            if store_full && Some(sent) == content_length {
+                let Some(file) = temp_file.take() else {
+                    return Ok(false);
+                };
                 file.sync_all()?;
-            }
-            state.store.commit_temp(&temp_path, template)?;
-            let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
-            stored = true;
-        } else if store_chunk {
-            if let Some(file) = temp_file.take() {
+                state.store.commit_temp(&temp_path, template)?;
+                Ok(true)
+            } else if store_chunk {
+                let (range, total) = content_range.expect("checked by store_chunk");
+                if sent != range.len() {
+                    return Ok(false);
+                }
+                let Some(file) = temp_file.take() else {
+                    return Ok(false);
+                };
                 file.sync_all()?;
-            }
-            let (range, total) = content_range.expect("checked by store_chunk");
-            if sent == range.len() {
-                stored = state
+                state
                     .store
                     .commit_chunk(&temp_path, template, total, range.start)
-                    .unwrap_or(false);
+            } else {
+                Ok(false)
+            }
+        })();
+        match commit {
+            Ok(value) => {
+                stored = value;
                 if stored {
                     let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
                 }
-            } else {
-                let _ = fs::remove_file(&temp_path);
             }
-        } else {
-            let _ = fs::remove_file(temp_path);
+            Err(error) => {
+                eprintln!("cannot store cached object for {host}{path}: {error}");
+            }
+        }
+        if !stored {
+            drop(temp_file.take());
+            let _ = fs::remove_file(&temp_path);
         }
     }
     Ok((status, sent, stored))
 }
 
 fn read_response_head(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut impl BufRead,
 ) -> io::Result<(u16, String, HashMap<String, String>)> {
     let mut first = String::new();
-    if reader.read_line(&mut first)? == 0 {
+    if read_line_limited(reader, &mut first, MAX_HEADER_LINE)? == 0 {
         return Err(invalid("empty upstream response"));
     }
     let mut parts = first.trim_end().splitn(3, ' ');
@@ -2226,16 +2663,42 @@ fn read_response_head(
         .ok_or_else(|| invalid("bad upstream status"))?
         .parse()
         .map_err(|_| invalid("bad upstream status"))?;
-    let reason = parts.next().unwrap_or("").to_owned();
+    // The reason phrase is echoed to the client; strip anything that
+    // could break out of the status line.
+    let reason: String = parts
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
     let mut headers = HashMap::new();
+    let mut total = first.len();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let read = read_line_limited(reader, &mut line, MAX_HEADER_LINE)?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        total += line.len();
+        if total > MAX_HEADER_TOTAL || headers.len() >= MAX_HEADER_COUNT {
+            return Err(invalid("upstream headers too large"));
+        }
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_owned();
+            // A value containing a bare CR or other controls would be
+            // header injection when forwarded to the client.
+            if value.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(invalid("invalid upstream header value"));
+            }
+            if name == "content-length" {
+                if let Some(existing) = headers.get(&name) {
+                    if *existing != value {
+                        return Err(invalid("conflicting upstream Content-Length headers"));
+                    }
+                }
+            }
+            headers.insert(name, value);
         }
     }
     Ok((status, reason, headers))
@@ -2264,113 +2727,176 @@ impl LiveCounting<'_> {
     }
 }
 
+/// Write all bytes, reporting how many actually reached the client
+/// even when the write fails part-way.
+fn write_counting(client: &mut dyn Write, bytes: &[u8]) -> (u64, io::Result<()>) {
+    let mut written = 0_u64;
+    while (written as usize) < bytes.len() {
+        match client.write(&bytes[written as usize..]) {
+            Ok(0) => {
+                return (
+                    written,
+                    Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "client write returned zero",
+                    )),
+                )
+            }
+            Ok(count) => written += count as u64,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return (written, Err(error)),
+        }
+    }
+    (written, Ok(()))
+}
+
+/// Mirror bytes into the cache temp file. A temp write failure (disk
+/// full above all) drops the temp file and keeps streaming to the
+/// client uncached instead of failing the request.
+fn write_temp(temp: &mut Option<File>, bytes: &[u8]) {
+    if let Some(file) = temp.as_mut() {
+        if let Err(error) = file.write_all(bytes) {
+            eprintln!("cache temp write failed, streaming uncached: {error}");
+            *temp = None;
+        }
+    }
+}
+
+fn throttle(sent: u64, max_bytes_per_second: u64, started: Instant) {
+    if max_bytes_per_second > 0 {
+        let expected = Duration::from_secs_f64(sent as f64 / max_bytes_per_second as f64);
+        if let Some(wait) = expected.checked_sub(started.elapsed()) {
+            thread::sleep(wait);
+        }
+    }
+}
+
+/// Copy exactly `remaining` bytes. Returns the bytes that reached the
+/// client together with the result, so a mid-body failure can be
+/// logged with the actual count.
 fn copy_exact(
     reader: &mut impl Read,
     client: &mut dyn Write,
-    mut temp: Option<&mut File>,
+    temp: &mut Option<File>,
     mut remaining: u64,
     max_bytes_per_second: u64,
     live: LiveCounting<'_>,
-) -> io::Result<u64> {
-    let started = std::time::Instant::now();
+) -> (u64, io::Result<()>) {
+    let started = Instant::now();
     let mut sent = 0;
     let mut buffer = [0_u8; 64 * 1024];
     while remaining > 0 {
         let wanted = remaining.min(buffer.len() as u64) as usize;
-        let read = reader.read(&mut buffer[..wanted])?;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "upstream body ended early",
-            ));
-        }
-        live.read_from_internet(read as u64);
-        client.write_all(&buffer[..read])?;
-        live.written_to_client(read as u64);
-        if let Some(file) = temp.as_deref_mut() {
-            file.write_all(&buffer[..read])?;
-        }
-        sent += read as u64;
-        remaining -= read as u64;
-        if max_bytes_per_second > 0 {
-            let expected = Duration::from_secs_f64(sent as f64 / max_bytes_per_second as f64);
-            if let Some(wait) = expected.checked_sub(started.elapsed()) {
-                thread::sleep(wait);
+        let read = match reader.read(&mut buffer[..wanted]) {
+            Ok(0) => {
+                return (
+                    sent,
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "upstream body ended early",
+                    )),
+                )
             }
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return (sent, Err(error)),
+        };
+        live.read_from_internet(read as u64);
+        let (written, result) = write_counting(client, &buffer[..read]);
+        sent += written;
+        live.written_to_client(written);
+        if let Err(error) = result {
+            return (sent, Err(error));
         }
+        write_temp(temp, &buffer[..read]);
+        remaining -= read as u64;
+        throttle(sent, max_bytes_per_second, started);
     }
-    Ok(sent)
+    (sent, Ok(()))
 }
 
 fn copy_to_eof(
     reader: &mut impl Read,
     client: &mut dyn Write,
-    mut temp: Option<&mut File>,
+    temp: &mut Option<File>,
     max_bytes_per_second: u64,
     live: LiveCounting<'_>,
-) -> io::Result<u64> {
-    let started = std::time::Instant::now();
+) -> (u64, io::Result<()>) {
+    let started = Instant::now();
     let mut sent = 0;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return (sent, Err(error)),
+        };
         live.read_from_internet(read as u64);
-        client.write_all(&buffer[..read])?;
-        live.written_to_client(read as u64);
-        if let Some(file) = temp.as_deref_mut() {
-            file.write_all(&buffer[..read])?;
+        let (written, result) = write_counting(client, &buffer[..read]);
+        sent += written;
+        live.written_to_client(written);
+        if let Err(error) = result {
+            return (sent, Err(error));
         }
-        sent += read as u64;
-        if max_bytes_per_second > 0 {
-            let expected = Duration::from_secs_f64(sent as f64 / max_bytes_per_second as f64);
-            if let Some(wait) = expected.checked_sub(started.elapsed()) {
-                thread::sleep(wait);
-            }
-        }
+        write_temp(temp, &buffer[..read]);
+        throttle(sent, max_bytes_per_second, started);
     }
-    Ok(sent)
+    (sent, Ok(()))
 }
 
 fn copy_chunked(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut impl BufRead,
     client: &mut dyn Write,
-    mut temp: Option<&mut File>,
+    temp: &mut Option<File>,
     max_bytes_per_second: u64,
     live: LiveCounting<'_>,
-) -> io::Result<u64> {
+) -> (u64, io::Result<()>) {
     let mut sent = 0;
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        if let Err(error) = read_line_limited(reader, &mut line, MAX_HEADER_LINE) {
+            return (sent, Err(error));
+        }
         let size_text = line.trim().split(';').next().unwrap_or("0");
-        let size = u64::from_str_radix(size_text, 16)
-            .map_err(|_| invalid("invalid upstream chunk size"))?;
+        let size = match u64::from_str_radix(size_text, 16) {
+            Ok(size) => size,
+            Err(_) => return (sent, Err(invalid("invalid upstream chunk size"))),
+        };
         if size == 0 {
+            let mut trailers = 0;
             loop {
                 let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0 || trailer == "\r\n" || trailer == "\n" {
-                    break;
+                match read_line_limited(reader, &mut trailer, MAX_HEADER_LINE) {
+                    Ok(0) => break,
+                    Ok(_) if trailer == "\r\n" || trailer == "\n" => break,
+                    Ok(_) => {
+                        trailers += 1;
+                        if trailers > MAX_HEADER_COUNT {
+                            return (sent, Err(invalid("upstream trailers too large")));
+                        }
+                    }
+                    Err(error) => return (sent, Err(error)),
                 }
             }
             break;
         }
-        sent += copy_exact(
-            reader,
-            client,
-            temp.as_deref_mut(),
-            size,
-            max_bytes_per_second,
-            live,
-        )?;
+        let (copied, result) = copy_exact(reader, client, temp, size, max_bytes_per_second, live);
+        sent += copied;
+        if let Err(error) = result {
+            return (sent, Err(error));
+        }
         let mut crlf = [0_u8; 2];
-        reader.read_exact(&mut crlf)?;
+        if let Err(error) = reader.read_exact(&mut crlf) {
+            return (sent, Err(error));
+        }
     }
-    Ok(sent)
+    (sent, Ok(()))
 }
 
+/// Serve a file from disk. Returns (status, bytes sent, result);
+/// status 0 means nothing was sent yet (the file could not be
+/// opened), so the caller may still send an error response.
 #[allow(clippy::too_many_arguments)]
 fn serve_file(
     stream: &mut TcpStream,
@@ -2381,17 +2907,20 @@ fn serve_file(
     head_only: bool,
     content_type: &str,
     cache_result: &str,
-) -> io::Result<u64> {
-    serve_open_file(
-        stream,
-        metrics,
-        File::open(path)?,
-        total,
-        range_header,
-        head_only,
-        content_type,
-        cache_result,
-    )
+) -> (u16, u64, io::Result<()>) {
+    match File::open(path) {
+        Ok(file) => serve_open_file(
+            stream,
+            metrics,
+            file,
+            total,
+            range_header,
+            head_only,
+            content_type,
+            cache_result,
+        ),
+        Err(error) => (0, 0, Err(error)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2404,7 +2933,10 @@ fn serve_open_file(
     head_only: bool,
     content_type: &str,
     cache_result: &str,
-) -> io::Result<u64> {
+) -> (u16, u64, io::Result<()>) {
+    // Multi-range: ignore Range and serve the full body with 200,
+    // which HTTP allows, instead of one wrong range or a 416.
+    let range_header = range_header.filter(|range| !is_multi_range(range));
     let (status, reason, start, length, content_range) = match range_header {
         Some(header) => match parse_range(header, total) {
             Ok(Some(range)) => (
@@ -2423,9 +2955,14 @@ fn serve_open_file(
                     "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                stream.write_all(head.as_bytes())?;
-                stream.write_all(body)?;
-                return Ok(body.len() as u64);
+                if let Err(error) = stream.write_all(head.as_bytes()) {
+                    return (416, 0, Err(error));
+                }
+                if head_only {
+                    return (416, 0, Ok(()));
+                }
+                let (written, result) = write_counting(stream, body);
+                return (416, written, result);
             }
         },
         None => (200, "OK", 0, total, None),
@@ -2437,17 +2974,22 @@ fn serve_open_file(
         head.push_str(&format!("Content-Range: {content_range}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
+    if let Err(error) = stream.write_all(head.as_bytes()) {
+        return (status, 0, Err(error));
+    }
     if head_only {
-        return Ok(0);
+        return (status, 0, Ok(()));
     }
     use std::io::Seek;
-    file.seek(io::SeekFrom::Start(start))?;
+    if let Err(error) = file.seek(io::SeekFrom::Start(start)) {
+        return (status, 0, Err(error));
+    }
     // Cache HIT / software download: serving a client, no internet traffic.
-    copy_exact(
+    let mut no_temp = None;
+    let (sent, result) = copy_exact(
         &mut file,
         stream,
-        None,
+        &mut no_temp,
         length,
         0,
         LiveCounting {
@@ -2455,7 +2997,8 @@ fn serve_open_file(
             count_internet: false,
             count_client: true,
         },
-    )
+    );
+    (status, sent, result)
 }
 
 fn send_text(
@@ -2556,4 +3099,207 @@ fn title_case(name: &str) -> String {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn request(method: &str, headers: &[(&str, &str)]) -> Request {
+        Request {
+            method: method.to_owned(),
+            target: "/api/cache/pause".to_owned(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn csrf_gate_requires_custom_header_and_json() {
+        assert!(management_request_allowed(&request("POST", &[])).is_err());
+        assert!(
+            management_request_allowed(&request("POST", &[("x-cache-meshy-request", "1")]))
+                .is_err()
+        );
+        assert!(management_request_allowed(&request(
+            "POST",
+            &[
+                ("x-cache-meshy-request", "1"),
+                ("content-type", "text/plain"),
+            ]
+        ))
+        .is_err());
+        assert!(management_request_allowed(&request(
+            "DELETE",
+            &[
+                ("x-cache-meshy-request", "1"),
+                ("content-type", "application/json"),
+            ]
+        ))
+        .is_ok());
+        // Reads are not state-changing and need no custom header.
+        assert!(management_request_allowed(&request("GET", &[])).is_ok());
+    }
+
+    #[test]
+    fn origin_must_match_host_when_present() {
+        let good = request(
+            "POST",
+            &[
+                ("x-cache-meshy-request", "1"),
+                ("content-type", "application/json"),
+                ("host", "192.168.1.118:8080"),
+                ("origin", "http://192.168.1.118:8080"),
+            ],
+        );
+        assert!(management_request_allowed(&good).is_ok());
+        let evil = request(
+            "POST",
+            &[
+                ("x-cache-meshy-request", "1"),
+                ("content-type", "application/json"),
+                ("host", "192.168.1.118:8080"),
+                ("origin", "http://evil.example"),
+            ],
+        );
+        assert!(management_request_allowed(&evil).is_err());
+        assert!(!origin_matches_host("null", Some("192.168.1.118:8080")));
+        assert!(!origin_matches_host("http://192.168.1.118:8080", None));
+    }
+
+    #[test]
+    fn self_targets_are_detected() {
+        let config = Config::default(); // proxy :80, management :8080, upstream :80
+        let own: SocketAddr = "192.168.1.118:80".parse().unwrap();
+        assert!(is_self_target("127.0.0.1", &config, None));
+        assert!(is_self_target("::1", &config, None));
+        assert!(is_self_target("localhost", &config, None));
+        assert!(is_self_target("192.168.1.118", &config, Some(own)));
+        assert!(!is_self_target("192.168.1.118", &config, None));
+        assert!(!is_self_target(
+            "dl.delivery.mp.microsoft.com",
+            &config,
+            Some(own)
+        ));
+        assert!(is_self_address(
+            &"127.0.0.1:8080".parse().unwrap(),
+            &config,
+            None
+        ));
+        assert!(!is_self_address(
+            &"127.0.0.1:9999".parse().unwrap(),
+            &config,
+            None
+        ));
+        // A test upstream on another port is not this cache.
+        let test_config = Config {
+            upstream_port: 9999,
+            ..Config::default()
+        };
+        assert!(!is_self_target("127.0.0.1", &test_config, None));
+    }
+
+    #[test]
+    fn proxy_target_rejects_non_80_ports() {
+        let mut req = request("GET", &[("host", "example.com:8080")]);
+        req.target = "/file".to_owned();
+        assert!(parse_proxy_target(&req).is_err());
+        req.headers
+            .insert("host".to_owned(), "example.com:80".to_owned());
+        assert_eq!(parse_proxy_target(&req).unwrap().0, "example.com");
+        req.target = "http://example.com:443/file".to_owned();
+        assert!(parse_proxy_target(&req).is_err());
+        req.target = "http://user@example.com/file".to_owned();
+        assert!(parse_proxy_target(&req).is_err());
+        req.target = "http://example.com:80/file?x=1".to_owned();
+        assert_eq!(
+            parse_proxy_target(&req).unwrap(),
+            ("example.com".to_owned(), "/file?x=1".to_owned())
+        );
+    }
+
+    #[test]
+    fn header_lines_are_bounded() {
+        let mut reader = Cursor::new(b"short\r\n".to_vec());
+        let mut line = String::new();
+        assert_eq!(read_line_limited(&mut reader, &mut line, 8192).unwrap(), 7);
+        let mut reader = Cursor::new(vec![b'x'; 100_000]);
+        assert!(read_line_limited(&mut reader, &mut line, 8192).is_err());
+        assert!(line.len() <= 8193, "line must not grow unbounded");
+    }
+
+    #[test]
+    fn header_deadline_stops_slow_drip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: x").unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = DeadlineReader::new(stream, Instant::now() + Duration::from_millis(200));
+        let started = Instant::now();
+        let mut line = String::new();
+        assert!(read_line_limited(&mut reader, &mut line, MAX_HEADER_LINE).is_ok());
+        // Second line never completes: the deadline must cut it off.
+        assert!(read_line_limited(&mut reader, &mut line, MAX_HEADER_LINE).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_write_failure_keeps_streaming() {
+        let metrics = Metrics::load(std::env::temp_dir().join("cache-meshy-test-metrics.json"));
+        let live = LiveCounting {
+            metrics: &metrics,
+            count_internet: false,
+            count_client: false,
+        };
+        // /dev/full fails every write with ENOSPC, like a full disk.
+        let mut temp = Some(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        );
+        let mut client: Vec<u8> = Vec::new();
+        let (sent, result) = copy_exact(
+            &mut Cursor::new(b"0123456789".to_vec()),
+            &mut client,
+            &mut temp,
+            10,
+            0,
+            live,
+        );
+        assert!(result.is_ok());
+        assert_eq!(sent, 10);
+        assert_eq!(client, b"0123456789");
+        assert!(temp.is_none(), "failed temp file is dropped");
+    }
+
+    #[test]
+    fn copy_exact_reports_partial_bytes() {
+        let metrics = Metrics::load(std::env::temp_dir().join("cache-meshy-test-metrics.json"));
+        let live = LiveCounting {
+            metrics: &metrics,
+            count_internet: false,
+            count_client: false,
+        };
+        let mut temp = None;
+        let mut client: Vec<u8> = Vec::new();
+        // Upstream promises 10 bytes, delivers 4, then ends.
+        let (sent, result) = copy_exact(
+            &mut Cursor::new(b"abcd".to_vec()),
+            &mut client,
+            &mut temp,
+            10,
+            0,
+            live,
+        );
+        assert_eq!(sent, 4);
+        assert!(result.is_err());
+        assert_eq!(client, b"abcd");
+    }
 }

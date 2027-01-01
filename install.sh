@@ -244,6 +244,7 @@ Wants=network-online.target
 Type=simple
 User=cache-meshy
 Group=cache-meshy
+UMask=0077
 ExecStart=${RUN_BIN} serve --config ${PREFIX}/etc/cache-meshy/config.toml
 Restart=always
 RestartSec=3

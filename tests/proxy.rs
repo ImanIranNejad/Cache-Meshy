@@ -142,6 +142,7 @@ released_at = "2026-01-01"
     assert!(panel.contains("speedInternet"), "{panel}");
     assert!(panel.contains("speedClient"), "{panel}");
     assert!(panel.contains("refreshInterval"), "{panel}");
+    assert!(panel.contains("X-Cache-Meshy-Request"), "{panel}");
     for choice in ["1", "2", "5", "10", "30"] {
         assert!(
             panel.contains(&format!("<option value=\"{choice}\"")),
@@ -205,7 +206,7 @@ released_at = "2026-01-01"
 }
 
 #[test]
-fn management_token_protects_panel_and_metrics_but_not_health() {
+fn management_token_protects_apis_but_not_panel_page_or_health() {
     let root: PathBuf =
         std::env::temp_dir().join(format!("cache-meshy-auth-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -225,7 +226,15 @@ fn management_token_protects_panel_and_metrics_but_not_health() {
 
     let health = request(address, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(health.contains("200 OK"), "{health}");
-    let denied = request(address, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    // The static panel page loads without a token so it can prompt for
+    // one; it holds no data by itself.
+    let panel = request(address, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(panel.contains("200 OK"), "{panel}");
+    assert!(panel.contains("Cache-Meshy"), "{panel}");
+    let denied = request(
+        address,
+        "GET /api/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
     assert!(denied.contains("401 Unauthorized"), "{denied}");
     let denied_control = request(
         address,
@@ -296,7 +305,7 @@ fn corrupt_object_is_never_served_and_control_api_works() {
         request(
             management_address,
             &format!(
-                "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -438,7 +447,7 @@ fn settings_wizard_service_and_nightly_controls_work() {
     let applied = request(
         address,
         &format!(
-            "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         ),
@@ -453,28 +462,28 @@ fn settings_wizard_service_and_nightly_controls_work() {
     // Stop persists across a fresh AppState (restart), Start clears it.
     let stopped = request(
         address,
-        "POST /api/service/stop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        "POST /api/service/stop HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(stopped.contains("\"cache_stopped\":true"), "{stopped}");
     let restarted_state = AppState::new(Config::load(&config_path).unwrap());
     assert!(restarted_state.cache_paused());
     let started = request(
         address,
-        "POST /api/service/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        "POST /api/service/start HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(started.contains("\"cache_stopped\":false"), "{started}");
 
     // Restart is recorded but does not exit the test process.
     let restart = request(
         address,
-        "POST /api/service/restart HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{\"confirm\":true}",
+        "POST /api/service/restart HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: 16\r\n\r\n{\"confirm\":true}",
     );
     assert!(restart.contains("\"restart_requested\":true"), "{restart}");
     assert!(restart.contains("\"process_will_exit\":false"), "{restart}");
 
     let run = request(
         address,
-        "POST /api/nightly/run HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        "POST /api/nightly/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(run.contains("\"started\":true"), "{run}");
     let mut nightly = String::new();
@@ -508,7 +517,7 @@ fn settings_wizard_service_and_nightly_controls_work() {
     );
     let apply_no_confirm = request(
         address,
-        "POST /api/update/apply HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /api/update/apply HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(apply_no_confirm.contains("400"), "{apply_no_confirm}");
     let panel = request(address, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -758,6 +767,304 @@ fn delivery_optimization_range_chunks_hit_for_second_client() {
     let hit = get_range("dl.delivery.mp.microsoft.com", corrupt_path, "0-99");
     assert!(hit.contains("X-Cache: HIT"), "{hit}");
     assert_eq!(upstream_requests.load(Ordering::Relaxed), 6);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Like `request`, but tolerates the server dropping the connection
+/// (oversized headers) instead of answering.
+fn request_lossy(address: std::net::SocketAddr, text: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = stream.write_all(text.as_bytes());
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    response
+}
+
+#[test]
+fn management_csrf_gate_blocks_cross_site_posts() {
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-csrf-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = management.local_addr().unwrap();
+    thread::spawn(move || accept_loop(management, state, ListenerKind::Management));
+
+    // A cross-site form post: no custom header, form content type.
+    let form = request(
+        address,
+        "POST /api/cache/pause HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: http://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(form.contains("403 Forbidden"), "{form}");
+    // Custom header but wrong content type.
+    let wrong_type = request(
+        address,
+        "POST /api/cache/pause HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(wrong_type.contains("403 Forbidden"), "{wrong_type}");
+    // Right headers but a foreign Origin.
+    let foreign = request(
+        address,
+        "POST /api/cache/pause HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nOrigin: http://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(foreign.contains("403 Forbidden"), "{foreign}");
+    // The panel's own call shape, same-origin.
+    let ok = request(
+        address,
+        &format!(
+            "POST /api/cache/pause HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nOrigin: http://{address}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    );
+    assert!(ok.contains("\"cache_paused\":true"), "{ok}");
+    // DELETE is state-changing too.
+    let delete = request(
+        address,
+        "DELETE /api/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(delete.contains("403 Forbidden"), "{delete}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn proxy_loop_guard_port_framing_and_partial_errors() {
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-framing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            let response: &[u8] = if text.contains("/encoded") {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: 8\r\nConnection: close\r\n\r\ngzipped!"
+            } else if text.contains("/chunked") {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+            } else if text.contains("/partial") {
+                // Promises 10 bytes, sends 4, then closes.
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd"
+            } else if text.contains("/nobody") {
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+            };
+            let _ = stream.write_all(response);
+        }
+    });
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        microsoft_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_port,
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    thread::spawn(move || accept_loop(proxy, state, ListenerKind::Proxy));
+
+    // A request that already passed through this cache must not loop,
+    // even for an unknown pass-through host.
+    let looped = request(
+        proxy_address,
+        "GET http://example.com/file HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 cache-meshy\r\n\r\n",
+    );
+    assert!(looped.contains("508 Loop Detected"), "{looped}");
+
+    // Non-80 ports are rejected, never silently fetched on port 80.
+    let port = request(
+        proxy_address,
+        "GET http://127.0.0.1:8080/file HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+    );
+    assert!(port.contains("400 Bad Request"), "{port}");
+    let host_port = request(
+        proxy_address,
+        "GET /file HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+    );
+    assert!(host_port.contains("400 Bad Request"), "{host_port}");
+    // Explicit :80 is fine.
+    let explicit = request(
+        proxy_address,
+        "GET http://127.0.0.1:80/file HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n",
+    );
+    assert!(explicit.contains("X-Cache: MISS"), "{explicit}");
+    assert!(explicit.ends_with("0123456789"), "{explicit}");
+
+    // Multi-range: 200 with the full body, from cache and from upstream.
+    let multi_hit = request(
+        proxy_address,
+        "GET /file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1,3-4\r\n\r\n",
+    );
+    assert!(multi_hit.contains("200 OK"), "{multi_hit}");
+    assert!(multi_hit.contains("X-Cache: HIT"), "{multi_hit}");
+    assert!(multi_hit.ends_with("0123456789"), "{multi_hit}");
+    let multi_miss = request(
+        proxy_address,
+        "GET /file2 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1,3-4\r\n\r\n",
+    );
+    assert!(multi_miss.contains("200 OK"), "{multi_miss}");
+    assert!(multi_miss.ends_with("0123456789"), "{multi_miss}");
+
+    // Encoded bodies keep Content-Encoding and are never stored.
+    let encoded = request(
+        proxy_address,
+        "GET /encoded HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(encoded.contains("Content-Encoding: gzip"), "{encoded}");
+    assert!(encoded.ends_with("gzipped!"), "{encoded}");
+    let encoded_again = request(
+        proxy_address,
+        "GET /encoded HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(encoded_again.contains("X-Cache: MISS"), "{encoded_again}");
+
+    // Chunked + Content-Length: the conflicting length is dropped and
+    // the dechunked body arrives intact, framed by close.
+    let chunked = request(
+        proxy_address,
+        "GET /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(!chunked.contains("Content-Length"), "{chunked}");
+    assert!(chunked.ends_with("hello world"), "{chunked}");
+
+    // 304 carries no body even with a Content-Length; do not wait for one.
+    let nobody = request(
+        proxy_address,
+        "GET /nobody HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(nobody.contains("304 Not Modified"), "{nobody}");
+    assert!(!nobody.contains("Content-Length"), "{nobody}");
+
+    // Mid-body upstream failure: headers + partial body only, no
+    // second 502 appended, and the log records ERROR-PARTIAL with the
+    // bytes actually sent.
+    let partial = request(
+        proxy_address,
+        "GET /partial HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(partial.contains("200 OK"), "{partial}");
+    assert!(partial.ends_with("abcd"), "{partial}");
+    assert!(!partial.contains("502"), "{partial}");
+    let log = fs::read_to_string(root.join("observations.jsonl")).unwrap();
+    assert!(log.contains("ERROR-PARTIAL"), "{log}");
+    assert!(log.contains("\"bytes_sent\":4"), "{log}");
+    assert!(log.contains("\"cache_result\":\"REJECTED\""), "{log}");
+
+    // Oversized header line and oversized header block are dropped,
+    // not buffered without bound.
+    let huge_line = format!(
+        "GET /file HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+        "x".repeat(20_000)
+    );
+    let dropped = request_lossy(proxy_address, &huge_line);
+    assert!(!dropped.contains("200 OK"), "oversized line answered");
+    let mut many = String::from("GET /file HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    for i in 0..100 {
+        many.push_str(&format!("X-Pad-{i}: {}\r\n", "x".repeat(1000)));
+    }
+    many.push_str("\r\n");
+    let dropped = request_lossy(proxy_address, &many);
+    assert!(!dropped.contains("200 OK"), "oversized headers answered");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn temp_failure_streams_uncached_and_self_target_is_rejected() {
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-tempfail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    // cache/tmp as a regular file: temp creation always fails, like a
+    // full or broken cache disk.
+    fs::create_dir_all(root.join("cache")).unwrap();
+    fs::write(root.join("cache/tmp"), b"not a directory").unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_requests = Arc::new(AtomicUsize::new(0));
+    let counter = upstream_requests.clone();
+    thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let mut stream = stream.unwrap();
+            counter.fetch_add(1, Ordering::Relaxed);
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            );
+        }
+    });
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        microsoft_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_port,
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    thread::spawn(move || accept_loop(proxy, state, ListenerKind::Proxy));
+
+    // The client still gets the full body, just uncached, both times.
+    for _ in 0..2 {
+        let response = request(
+            proxy_address,
+            "GET /file HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(response.contains("200 OK"), "{response}");
+        assert!(response.contains("X-Cache: MISS"), "{response}");
+        assert!(response.ends_with("0123456789"), "{response}");
+    }
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 2);
+
+    // Fetching our own listen address (upstream port == proxy port,
+    // as in production on port 80) is rejected instead of recursing,
+    // for allowlisted and unknown pass-through hosts alike.
+    let self_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let self_address = self_proxy.local_addr().unwrap();
+    let config = Config {
+        cache_dir: root.join("cache2"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations2.jsonl"),
+        metrics_path: root.join("metrics2.json"),
+        proxy_listen: self_address,
+        microsoft_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_port: self_address.port(),
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    thread::spawn(move || accept_loop(self_proxy, state, ListenerKind::Proxy));
+    let own = request(
+        self_address,
+        "GET http://127.0.0.1/file HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(own.contains("508 Loop Detected"), "{own}");
+    let localhost = request(
+        self_address,
+        "GET http://localhost/file HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(localhost.contains("508 Loop Detected"), "{localhost}");
 
     let _ = fs::remove_dir_all(root);
 }

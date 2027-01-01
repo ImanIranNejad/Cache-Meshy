@@ -114,7 +114,7 @@ dialog{width:min(520px,92vw);margin-top:12vh;padding:12px;border:1px solid var(-
 
 <div class="view" data-view="files"><section class="card"><div class="section-head"><h2 data-i18n="inventory"></h2><div class="toolbar"><input type="search" id="inventorySearch"><span class="hint" id="inventoryCount"></span></div></div><div id="inventory" class="scrollbox inventory-scroll"></div></section></div>
 
-<div class="view" data-view="activity"><section class="card"><div class="section-head"><h2 data-i18n="activity"></h2><div class="toolbar"><select id="activityFilter"><option value="">ALL</option><option>HIT</option><option>MISS</option><option>MISS-STORED</option><option>PASSTHROUGH</option><option>REJECTED</option><option>ERROR</option><option>SOFTWARE</option></select><input type="search" id="activitySearch"></div></div><div id="activity" class="scrollbox activity-scroll"></div></section></div>
+<div class="view" data-view="activity"><section class="card"><div class="section-head"><h2 data-i18n="activity"></h2><div class="toolbar"><select id="activityFilter"><option value="">ALL</option><option>HIT</option><option>MISS</option><option>MISS-STORED</option><option>PASSTHROUGH</option><option>REJECTED</option><option>ERROR</option><option>ERROR-PARTIAL</option><option>SOFTWARE</option></select><input type="search" id="activitySearch"></div></div><div id="activity" class="scrollbox activity-scroll"></div></section></div>
 
 <div class="view" data-view="maint">
 <section class="two"><div class="card" id="updateSection"><div class="section-head"><h2 data-i18n="updateTitle"></h2><div class="toolbar"><button id="updateCheckBtn" type="button" data-i18n="checkUpdate"></button><button id="updateApplyBtn" type="button" class="primary" data-i18n="updateNow" disabled></button></div></div><div id="updateStatus" class="hint"></div></div>
@@ -267,7 +267,7 @@ $('inventory').innerHTML=objects.length?`<table><thead><tr><th>${t().host}</th><
 </div></td></tr>`).join('')}</tbody></table>`:`<div class="empty">${t().noData}</div>`;
 })}
 async function api(path,options={}){let token=sessionStorage.getItem('cache-meshy-token')||'';
-const run=()=>fetch(path,{...options,headers:{...(options.body?{'Content-Type':'application/json'}:{}),...(token?{'X-Cache-Meshy-Token':token}:{})}});
+const run=()=>fetch(path,{...options,headers:{'X-Cache-Meshy-Request':'1',...((options.body||(options.method&&options.method!=='GET'))?{'Content-Type':'application/json'}:{}),...(token?{'X-Cache-Meshy-Token':token}:{})}});
 let r=await run();
 if(r.status===401){token=prompt(t().token)||'';if(token){sessionStorage.setItem('cache-meshy-token',token);r=await run()}}
 const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{}

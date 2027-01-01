@@ -12,9 +12,13 @@
 - Restrict management TCP 8080 to trusted LAN/admin addresses where possible.
   The panel reveals traffic metadata and can pause, prune, verify and clear
   the cache; never expose it to the internet or an untrusted customer
-  network. Set `management_token` so the panel, metrics, control API and
-  software downloads require it, while `/healthz` stays open. Control calls
-  accept only small JSON bodies and exact 64-hex object keys.
+  network. Set `management_token` so metrics, the control API and
+  software downloads require it, while `/healthz` and the static panel
+  page stay open (the panel prompts for the token; it holds no data by
+  itself). Control calls accept only small JSON bodies and exact 64-hex
+  object keys, and state-changing calls require a custom header plus a
+  JSON content type, with `Origin` checked against `Host` when present,
+  so a cross-site form cannot drive the API.
 - The service runs as a dedicated system user with systemd hardening and only
   the capability needed to bind port 80.
 - Router steering must exclude the cache VM itself and fail open when health

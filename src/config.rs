@@ -241,10 +241,35 @@ impl Config {
         }
         let temp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
         let write = (|| -> std::io::Result<()> {
-            let mut file = File::create(&temp)?;
+            // The config can hold the management token: create the temp
+            // file 0600 so the renamed config is never group/world
+            // readable, whatever the umask or previous file mode was.
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // A leftover temp file from an earlier crash could carry
+                // wider permissions; mode() only applies on creation.
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
-            fs::rename(&temp, path)
+            drop(file);
+            fs::rename(&temp, path)?;
+            // Fsync the directory so the rename itself survives a crash.
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    File::open(parent)?.sync_all()?;
+                }
+            }
+            Ok(())
         })();
         if let Err(error) = write {
             let _ = fs::remove_file(&temp);
@@ -284,14 +309,15 @@ pub fn parse_prefetch_url(url: &str) -> Result<(String, String), String> {
     if rest.contains(char::is_whitespace) || rest.contains('#') {
         return Err(format!("invalid prefetch URL: {url}"));
     }
-    let (host, path) = match rest.split_once('/') {
-        Some((host, path)) => (host, format!("/{path}")),
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_owned()),
     };
-    if host.is_empty() || host.contains('@') {
-        return Err(format!("invalid prefetch URL host: {url}"));
-    }
-    Ok((crate::allowlist::normalize_host(host), path))
+    // Rejects userinfo and any port other than 80 instead of silently
+    // fetching port 80 for a URL that named a different service.
+    let host = crate::allowlist::parse_authority(authority)
+        .map_err(|_| format!("invalid prefetch URL host: {url}"))?;
+    Ok((host, path))
 }
 
 #[cfg(test)]
@@ -325,6 +351,12 @@ mod tests {
         config.nightly.prefetch_urls =
             vec!["http://dl.delivery.mp.microsoft.com/example.cab".to_owned()];
         config.save_atomic(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config may hold the management token");
+        }
         let loaded = Config::load(&path).unwrap();
         assert!(!loaded.setup_completed);
         assert_eq!(loaded.quotas.total_bytes, config.quotas.total_bytes);
@@ -343,6 +375,9 @@ mod tests {
             vec!["https://dl.delivery.mp.microsoft.com/x.cab".to_owned()];
         assert!(config.validate().is_err());
         config.nightly.prefetch_urls = vec!["http://example.com/x.cab".to_owned()];
+        assert!(config.validate().is_err());
+        config.nightly.prefetch_urls =
+            vec!["http://dl.delivery.mp.microsoft.com:8080/x.cab".to_owned()];
         assert!(config.validate().is_err());
     }
 
