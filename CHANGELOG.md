@@ -4,6 +4,15 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.9
+
+### Fixed
+- Upstream connect tries IPv4 addresses first with a short per-address
+  cap and falls back to canonical Delivery Optimization host addresses;
+  an unreachable IPv6 answer no longer masks the real error or stalls
+  fills. Observation log and panel events now carry the upstream
+  failure detail for every ERROR.
+
 ## 0.5.8
 
 ### Fixed

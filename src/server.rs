@@ -603,14 +603,6 @@ impl From<io::Error> for FetchFailure {
 }
 
 impl FetchFailure {
-    fn loop_detected(message: &str) -> Self {
-        Self {
-            error: invalid(message),
-            status: 508,
-            partial: None,
-        }
-    }
-
     fn partial(error: io::Error, status: u16, sent: u64) -> Self {
         Self {
             error,
@@ -1826,6 +1818,54 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<Pref
     })
 }
 
+/// Connect to an upstream host trying every resolved address:
+/// IPv4 first (shop LANs are IPv4; an AAAA-first answer otherwise
+/// burns the whole timeout or fails "Network is unreachable" and
+/// masks the real IPv4 error), short per-address cap, and for
+/// Delivery Optimization shard names the canonical
+/// dl.delivery.mp.microsoft.com addresses appended as fallback
+/// (same signed path, original Host header kept by the caller).
+/// Failure detail names every address tried.
+fn connect_upstream(
+    config: &Config,
+    host: &str,
+    own_addr: Option<SocketAddr>,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let connect_host = config.upstream_connect_host.as_deref().unwrap_or(host);
+    let mut addresses: Vec<SocketAddr> = (connect_host, config.upstream_port)
+        .to_socket_addrs()
+        .map(|iter| iter.collect())
+        .unwrap_or_default();
+    if config.upstream_connect_host.is_none()
+        && host.ends_with(".dl.delivery.mp.microsoft.com")
+        && host != "dl.delivery.mp.microsoft.com"
+    {
+        if let Ok(extra) = ("dl.delivery.mp.microsoft.com", config.upstream_port).to_socket_addrs()
+        {
+            addresses.extend(extra);
+        }
+    }
+    addresses.retain(|address| !is_self_address(address, config, own_addr));
+    addresses.sort_by_key(|address| address.is_ipv6());
+    addresses.dedup();
+    if addresses.is_empty() {
+        return Err(invalid("upstream host did not resolve"));
+    }
+    let per_address = timeout.min(Duration::from_secs(5));
+    let mut failures = Vec::new();
+    for address in &addresses {
+        match TcpStream::connect_timeout(address, per_address) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failures.push(format!("{address}: {error}")),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        format!("upstream connect failed ({})", failures.join("; ")),
+    ))
+}
+
 fn head_upstream(
     _state: &AppState,
     config: &Config,
@@ -1833,26 +1873,7 @@ fn head_upstream(
     path: &str,
 ) -> io::Result<(u16, HashMap<String, String>)> {
     let timeout = Duration::from_secs(config.upstream_timeout_seconds);
-    let connect_host = config.upstream_connect_host.as_deref().unwrap_or(host);
-    let addresses: Vec<_> = (connect_host, config.upstream_port)
-        .to_socket_addrs()?
-        .filter(|address| !is_self_address(address, config, None))
-        .collect();
-    let mut last_error = None;
-    let mut upstream = None;
-    for address in &addresses {
-        match TcpStream::connect_timeout(address, timeout) {
-            Ok(stream) => {
-                upstream = Some(stream);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let mut upstream = match upstream {
-        Some(stream) => stream,
-        None => return Err(last_error.unwrap_or_else(|| invalid("upstream host did not resolve"))),
-    };
+    let mut upstream = connect_upstream(config, host, None, timeout)?;
     upstream.set_read_timeout(Some(timeout))?;
     upstream.set_write_timeout(Some(timeout))?;
     upstream.write_all(
@@ -2492,6 +2513,7 @@ fn record_software(
             bytes_sent: sent,
             miss_reason: None,
             coverage_percent: None,
+            error: None,
         },
         false,
     );
@@ -2513,7 +2535,7 @@ fn handle_proxy(
         Err(error) => {
             let sent = send_text(stream, 400, "Bad Request", &format!("{error}\n"), &[])?;
             log(
-                state, &client, request, "", "/", false, "ERROR", 400, sent, None,
+                state, &client, request, "", "/", false, "ERROR", 400, sent, None, None,
             );
             return Ok(());
         }
@@ -2537,6 +2559,7 @@ fn handle_proxy(
             405,
             sent,
             None,
+            None,
         );
         return Ok(());
     }
@@ -2558,14 +2581,14 @@ fn handle_proxy(
             &[],
         )?;
         log(
-            state, &client, request, &host, &path, candidate, "REJECTED", 508, sent, None,
+            state, &client, request, &host, &path, candidate, "REJECTED", 508, sent, None, None,
         );
         return Ok(());
     }
     if !candidate && config.unknown_host_policy == UnknownHostPolicy::Reject {
         let sent = send_text(stream, 403, "Forbidden", "host is not allowlisted\n", &[])?;
         log(
-            state, &client, request, &host, &path, false, "REJECTED", 403, sent, None,
+            state, &client, request, &host, &path, false, "REJECTED", 403, sent, None, None,
         );
         return Ok(());
     }
@@ -2617,6 +2640,7 @@ fn handle_proxy(
                     status,
                     sent,
                     None,
+                    None,
                 );
                 return Ok(());
             }
@@ -2662,6 +2686,7 @@ fn handle_proxy(
                     status,
                     sent,
                     None,
+                    None,
                 );
                 return Ok(());
             }
@@ -2705,6 +2730,7 @@ fn handle_proxy(
                 status,
                 sent,
                 miss_info.as_ref(),
+                None,
             );
             Ok(())
         }
@@ -2728,6 +2754,7 @@ fn handle_proxy(
                     status,
                     sent,
                     miss_info.as_ref(),
+                    Some(&failure.error.to_string()),
                 );
                 Ok(())
             }
@@ -2759,6 +2786,7 @@ fn handle_proxy(
                     failure.status,
                     sent,
                     miss_info.as_ref(),
+                    Some(&failure.error.to_string()),
                 );
                 Ok(())
             }
@@ -3101,42 +3129,7 @@ fn fetch_upstream(
 ) -> Result<(u16, u64, bool), FetchFailure> {
     let config = state.config();
     let timeout = Duration::from_secs(config.upstream_timeout_seconds);
-    let connect_host = config.upstream_connect_host.as_deref().unwrap_or(host);
-    let resolved: Vec<_> = (connect_host, config.upstream_port)
-        .to_socket_addrs()?
-        .collect();
-    if resolved.is_empty() {
-        return Err(invalid("upstream host did not resolve").into());
-    }
-    // Never connect back into our own listeners, whatever DNS says:
-    // that is the recursion that unknown-host pass-through must not do.
-    let addresses: Vec<_> = resolved
-        .into_iter()
-        .filter(|address| !is_self_address(address, &config, own_addr))
-        .collect();
-    if addresses.is_empty() {
-        return Err(FetchFailure::loop_detected(
-            "upstream target resolves to this cache itself",
-        ));
-    }
-    // Microsoft CDN names answer with both A and AAAA records. On an
-    // IPv4-only LAN the first address may be unreachable IPv6, so try
-    // every resolved address instead of failing on the first one.
-    let mut upstream = None;
-    let mut last_error = None;
-    for address in &addresses {
-        match TcpStream::connect_timeout(address, timeout) {
-            Ok(stream) => {
-                upstream = Some(stream);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let mut upstream = match upstream {
-        Some(stream) => stream,
-        None => return Err(last_error.expect("at least one address was tried").into()),
-    };
+    let mut upstream = connect_upstream(&config, host, own_addr, timeout)?;
     upstream.set_read_timeout(Some(timeout))?;
     upstream.set_write_timeout(Some(timeout))?;
 
@@ -3832,6 +3825,7 @@ fn log(
     status: u16,
     sent: u64,
     miss: Option<&MissInfo>,
+    error: Option<&str>,
 ) {
     let observation = Observation {
         timestamp: now(),
@@ -3846,6 +3840,7 @@ fn log(
         bytes_sent: sent,
         miss_reason: miss.map(|info| info.reason.to_owned()),
         coverage_percent: miss.and_then(|info| info.coverage_percent),
+        error: error.map(str::to_owned),
     };
     state.metrics.record(
         ActivityEvent {
@@ -3859,6 +3854,7 @@ fn log(
             bytes_sent: observation.bytes_sent,
             miss_reason: observation.miss_reason.clone(),
             coverage_percent: observation.coverage_percent,
+            error: observation.error.clone(),
         },
         candidate,
     );

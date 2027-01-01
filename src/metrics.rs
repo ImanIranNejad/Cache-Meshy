@@ -80,6 +80,8 @@ pub struct ActivityEvent {
     pub miss_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -513,6 +515,7 @@ mod tests {
             bytes_sent: bytes,
             miss_reason: None,
             coverage_percent: None,
+            error: None,
         }
     }
 

@@ -23,6 +23,10 @@ pub struct Observation {
     /// Stored coverage of the object at miss time, percent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_percent: Option<f64>,
+    /// Upstream failure detail for ERROR results (address tried,
+    /// OS error), so a 502 is diagnosable from the log alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub struct ObservationLog {
