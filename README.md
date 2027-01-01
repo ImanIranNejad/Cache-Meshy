@@ -41,7 +41,7 @@ curl http://127.0.0.1:8080/api/metrics
 
 Control panel: `http://<cache-vm-ip>:8080/` — live use, HIT/MISS, bytes
 cached/served/fetched, storage and integrity status, top hosts, a scrollable
-server resource monitoring (CPU/RAM/disk usage cards on the dashboard home, plus a Server view with CPU cores, RAM/swap, disk and network I/O, top processes), activity log with sequential event numbers (newer events have higher numbers) and a one-click diagnostic-log download (version, redacted
+server resource monitoring (CPU/RAM usage and live disk read/write speed cards on the dashboard home, plus a Server view with CPU cores, RAM/swap, disk and network I/O, top processes), activity log with sequential event numbers (newer events have higher numbers) and a one-click diagnostic-log download (version, redacted
 settings, metrics and the observation-log tail in one text file), a
 searchable cached-files table and cache controls
 (pause/resume, verify, pin, delete, prune, clear) in Persian or English, dark

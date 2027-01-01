@@ -142,6 +142,9 @@ released_at = "2026-01-01"
     assert!(panel.contains("speedInternet"), "{panel}");
     assert!(panel.contains("speedClient"), "{panel}");
     assert!(panel.contains("refreshInterval"), "{panel}");
+    // Dashboard disk card shows live disk I/O speed, not usage.
+    assert!(panel.contains("dio.read_bps"), "{panel}");
+    assert!(panel.contains("dio.write_bps"), "{panel}");
     assert!(panel.contains("X-Cache-Meshy-Request"), "{panel}");
     assert!(
         panel.contains("https://github.com/ImanIranNejad/Cache-Meshy"),

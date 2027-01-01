@@ -9,6 +9,13 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.6.6
+
+### Fixed
+- The dashboard disk card now shows live disk I/O speed (total
+  read+write, with read and write separately) instead of filesystem
+  usage; the usage percentage stays as small secondary text.
+
 ## 0.6.5
 
 ### Added

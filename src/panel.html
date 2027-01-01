@@ -388,10 +388,12 @@ function fmtDur(sec){sec=Math.floor(sec||0);const d=Math.floor(sec/86400),h=Math
 function renderHomeSys(){const el=$('homeSys');if(!el)return;const L=t();const d=lastSystem||{};const cpu=d.cpu||{},mem=d.memory||{};
 const disks=(lastData&&lastData.disk&&lastData.disk.disks)||[];const dk=disks.find(x=>x&&x.total_bytes)||null;
 const dkPct=dk&&dk.total_bytes?Math.min(100,(dk.used_bytes!=null?dk.used_bytes:(dk.total_bytes-(dk.available_bytes||0)))*100/dk.total_bytes):null;
+const dio=d.disk_io||{};const dioTotal=(dio.read_bps==null&&dio.write_bps==null)?null:(Number(dio.read_bps||0)+Number(dio.write_bps||0));
+const diskCard=`<a class="card" href="#server"><div class="label">${L.diskIo}</div><div class="sys-big"><span class="ltr">${dioTotal==null?'…':rateHtml(dioTotal)}</span></div><div class="hint"><span class="ltr">↓ ${rateHtml(dio.read_bps)} · ↑ ${rateHtml(dio.write_bps)}</span></div><div class="hint">${L.readLbl} / ${L.writeLbl}${dkPct==null?'':` · <span class="ltr">${dkPct.toFixed(1)}%</span> ${L.diskLbl}`}</div></a>`;
 const card=(title,pct,w,c,sub)=>`<a class="card" href="#server"><div class="label">${title}</div><div class="sys-big ${sysCls(pct,w,c)}"><span class="ltr">${pct==null?'…':Number(pct).toFixed(1)+'%'}</span></div><div class="meter"><i class="${sysCls(pct,w,c)}" style="width:${Math.min(100,pct||0)}%"></i></div><div class="hint">${sub}</div></a>`;
 el.innerHTML=card(L.cpuLbl,cpu.percent,75,90,`<span class="ltr">user ${cpu.user==null?'–':Number(cpu.user).toFixed(1)}% · sys ${cpu.system==null?'–':Number(cpu.system).toFixed(1)}% · iowait ${cpu.iowait==null?'–':Number(cpu.iowait).toFixed(1)}%</span>`)
 +card(L.ramLbl,mem.percent,80,92,`<span class="ltr">${bytesHtml(mem.used_bytes||0)} / ${bytesHtml(mem.total_bytes||0)}</span>`)
-+card(L.diskLbl,dkPct,80,92,dk?`<span class="ltr">${bytesHtml(dk.used_bytes!=null?dk.used_bytes:dk.total_bytes-(dk.available_bytes||0))} / ${bytesHtml(dk.total_bytes)}</span> · <span class="mono ltr">${esc(dk.mount_point||dk.path||'')}</span>`:esc(L.diskUnknown))}
++diskCard}
 function renderSystem(){const d=lastSystem;if(!d)return;const L=t();
 pushHist('cpu',d.cpu&&d.cpu.percent);pushHist('ram',d.memory&&d.memory.percent);
 pushHist('netRx',d.network&&d.network.rx_bps);pushHist('netTx',d.network&&d.network.tx_bps);
