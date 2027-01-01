@@ -523,3 +523,241 @@ fn settings_wizard_service_and_nightly_controls_work() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn delivery_optimization_range_chunks_hit_for_second_client() {
+    use cache_meshy::cache_key::CacheKey;
+    use cache_meshy::store::{ObjectMeta, Store};
+
+    let root: PathBuf = std::env::temp_dir().join(format!("cache-meshy-do-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    // Deterministic 1000-byte payload.
+    let payload: String = (0..1000)
+        .map(|i| char::from(b'0' + (i % 10) as u8))
+        .collect();
+
+    // Seed a pre-0.4.1 complete object under the legacy key (host
+    // variant + signed query) to prove the read fallback serves it.
+    {
+        let store = Store::new(root.join("cache"));
+        let legacy = CacheKey::legacy_new(
+            "microsoft",
+            "tlu.dl.delivery.mp.microsoft.com",
+            "/filestreamingservice/files/legacy?P1=old&P2=404&P3=2&P4=oldsign",
+            None,
+        );
+        let temp = store.temp_path(&legacy).unwrap();
+        fs::write(&temp, payload.as_bytes()).unwrap();
+        store
+            .commit_temp(
+                &temp,
+                ObjectMeta {
+                    key: legacy.as_str().to_owned(),
+                    service: "microsoft".to_owned(),
+                    host: "tlu.dl.delivery.mp.microsoft.com".to_owned(),
+                    path_and_query: "/filestreamingservice/files/legacy".to_owned(),
+                    length: 1000,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    created_at: 0,
+                    last_accessed_at: 0,
+                    pinned: false,
+                    sha256: None,
+                    verified_at: None,
+                    complete: true,
+                    intervals: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_requests = Arc::new(AtomicUsize::new(0));
+    let counter = upstream_requests.clone();
+    let upstream_payload = payload.clone();
+    thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let mut stream = stream.unwrap();
+            counter.fetch_add(1, Ordering::Relaxed);
+            let payload = upstream_payload.clone();
+            thread::spawn(move || {
+                let mut buffer = [0_u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let range = text.lines().find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .map(str::to_owned)
+                });
+                let response = match range {
+                    Some(range) => {
+                        let (start, end) = range.trim().split_once('-').unwrap();
+                        let start: usize = start.parse().unwrap();
+                        let end: usize = if end.is_empty() {
+                            payload.len() - 1
+                        } else {
+                            end.parse().unwrap()
+                        };
+                        let body = &payload[start..=end];
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            payload.len(),
+                            body.len()
+                        )
+                    }
+                    None => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    ),
+                };
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        microsoft_hosts: vec![
+            "*.dl.delivery.mp.microsoft.com".to_owned(),
+            "dl.delivery.mp.microsoft.com".to_owned(),
+        ],
+        unknown_host_policy: UnknownHostPolicy::Reject,
+        upstream_port,
+        upstream_connect_host: Some("127.0.0.1".to_owned()),
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let proxy_state = state.clone();
+    thread::spawn(move || accept_loop(proxy, proxy_state, ListenerKind::Proxy));
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let management_address = management.local_addr().unwrap();
+    thread::spawn(move || accept_loop(management, state, ListenerKind::Management));
+
+    let body = |response: &str| response.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+    let get_range = |host: &str, path: &str, range: &str| {
+        request(
+            proxy_address,
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes={range}\r\n\r\n"),
+        )
+    };
+
+    // Legacy complete object serves under a different host variant and
+    // different signed query, with zero upstream traffic.
+    let legacy_hit = get_range(
+        "dl.delivery.mp.microsoft.com",
+        "/filestreamingservice/files/legacy?P1=new&P2=404&P3=2&P4=newsign",
+        "10-19",
+    );
+    assert!(legacy_hit.contains("X-Cache: HIT"), "{legacy_hit}");
+    assert_eq!(body(&legacy_hit), payload[10..20]);
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 0);
+
+    // First client: DO-style 256-byte chunks, signed URL, tlu host.
+    let first_path = "/filestreamingservice/files/abc?P1=111&P2=404&P3=2&P4=firstsign";
+    for (start, end) in [(0, 255), (256, 511)] {
+        let response = get_range(
+            "tlu.dl.delivery.mp.microsoft.com",
+            first_path,
+            &format!("{start}-{end}"),
+        );
+        assert!(response.contains("206 Partial Content"), "{response}");
+        assert!(response.contains("X-Cache: MISS"), "{response}");
+        assert_eq!(body(&response), payload[start..=end]);
+    }
+    // Partial object is visible with coverage, counted by stored bytes.
+    let inventory = request(
+        management_address,
+        "GET /api/cache HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(inventory.contains("\"complete\":false"), "{inventory}");
+    assert!(inventory.contains("\"stored_bytes\":512"), "{inventory}");
+    assert!(
+        inventory.contains("\"integrity\":\"partial-hash-recorded\""),
+        "{inventory}"
+    );
+    assert!(!inventory.contains("firstsign"), "{inventory}");
+
+    for (start, end) in [(512, 767), (768, 999)] {
+        let response = get_range(
+            "tlu.dl.delivery.mp.microsoft.com",
+            first_path,
+            &format!("{start}-{end}"),
+        );
+        assert!(response.contains("X-Cache: MISS"), "{response}");
+        assert_eq!(body(&response), payload[start..=end]);
+    }
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 4);
+    let log = fs::read_to_string(root.join("observations.jsonl")).unwrap();
+    assert!(log.contains("MISS-STORED"), "{log}");
+    assert!(!log.contains("firstsign"), "{log}");
+    assert!(log.contains("P4=REDACTED"), "{log}");
+
+    // Second client: different host variant, different signed query,
+    // different chunk boundaries — everything must HIT.
+    let second_path = "/filestreamingservice/files/abc?P1=222&P2=404&P3=2&P4=secondsign";
+    for (start, end) in [(0, 99), (100, 599), (600, 999)] {
+        let response = get_range(
+            "msedge.b.tlu.dl.delivery.mp.microsoft.com",
+            second_path,
+            &format!("{start}-{end}"),
+        );
+        assert!(response.contains("206 Partial Content"), "{response}");
+        assert!(response.contains("X-Cache: HIT"), "{response}");
+        assert_eq!(body(&response), payload[start..=end]);
+    }
+    // Suffix and open ranges hit too.
+    let suffix = get_range("dl.delivery.mp.microsoft.com", second_path, "-100");
+    assert!(suffix.contains("X-Cache: HIT"), "{suffix}");
+    assert_eq!(body(&suffix), payload[900..]);
+    let open = get_range("dl.delivery.mp.microsoft.com", second_path, "900-");
+    assert!(open.contains("X-Cache: HIT"), "{open}");
+    assert_eq!(body(&open), payload[900..]);
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 4);
+
+    // Corrupt chunk: stored partial, flip a byte, next request must
+    // refetch that range upstream and serve correct bytes.
+    let corrupt_path = "/filestreamingservice/files/corrupt?P4=sign";
+    let stored = get_range("tlu.dl.delivery.mp.microsoft.com", corrupt_path, "0-99");
+    assert!(stored.contains("X-Cache: MISS"), "{stored}");
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 5);
+    let objects_dir = root.join("cache/objects");
+    let mut bins = Vec::new();
+    for shard in fs::read_dir(&objects_dir).unwrap() {
+        for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|x| x == "bin") {
+                bins.push(path);
+            }
+        }
+    }
+    // The partial sparse file is the one whose bytes are payload then zeros.
+    let partial_bin = bins
+        .iter()
+        .find(|path| {
+            let bytes = fs::read(path).unwrap();
+            bytes.len() == 1000 && bytes[100..].iter().all(|b| *b == 0)
+        })
+        .expect("partial sparse file")
+        .clone();
+    let mut bytes = fs::read(&partial_bin).unwrap();
+    bytes[5] = b'X';
+    fs::write(&partial_bin, bytes).unwrap();
+    let refetched = get_range("dl.delivery.mp.microsoft.com", corrupt_path, "0-99");
+    assert!(refetched.contains("X-Cache: MISS"), "{refetched}");
+    assert_eq!(body(&refetched), payload[0..100]);
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 6);
+    let hit = get_range("dl.delivery.mp.microsoft.com", corrupt_path, "0-99");
+    assert!(hit.contains("X-Cache: HIT"), "{hit}");
+    assert_eq!(upstream_requests.load(Ordering::Relaxed), 6);
+
+    let _ = fs::remove_dir_all(root);
+}

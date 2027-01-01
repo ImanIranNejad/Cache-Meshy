@@ -4,6 +4,23 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.4.1
+
+### Fixed
+- Windows Update / Delivery Optimization downloads are fetched as many
+  `206` Range chunks (256 KiB–1 MiB, varying boundaries) from host
+  variants (`tlu.dl.*`, `msedge.b.tlu.dl.*`, `dl.*`) with per-client
+  signed `P1`–`P4` query parameters. Those chunks were never stored and
+  the same file keyed differently per client, so a second PC
+  re-downloaded everything. Chunks are now stored into a sparse object
+  with per-interval SHA-256 (verified before every HIT; corrupt
+  intervals are dropped and refetched), the cache key canonicalizes
+  the delivery host and strips `P1`–`P4` (also redacted in logs and
+  metadata), and complete objects stored by older versions are found
+  through a legacy-key index and rekeyed on first use, so existing
+  cache content is not wasted. Partial objects count toward quota and
+  disk usage by covered bytes and show coverage in the inventory.
+
 ## 0.4.0
 
 ### Added

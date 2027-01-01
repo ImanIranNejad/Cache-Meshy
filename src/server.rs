@@ -1,12 +1,12 @@
 use crate::allowlist::{is_allowed, normalize_host};
-use crate::cache_key::{redacted_path_and_query, CacheKey};
+use crate::cache_key::{canonical_host, redacted_path_and_query, CacheKey};
 use crate::config::{parse_prefetch_url, parse_time_of_day, Config, UnknownHostPolicy};
 use crate::disk::{dir_size_bounded, file_size, filesystem_for};
 use crate::maintenance::{is_due, local_clock, next_run_label, NightlyStatus};
 use crate::metrics::{ActivityEvent, Metrics};
 use crate::observation::{Observation, ObservationLog};
 use crate::panel::PANEL_HTML;
-use crate::range::parse_range;
+use crate::range::{parse_content_range, parse_range};
 use crate::software::{version_path, Catalog};
 use crate::store::{now, ObjectMeta, Store, VerifyStatus};
 use crate::update::{apply_update, check_latest, current_version, ReleaseInfo};
@@ -40,6 +40,10 @@ pub struct AppState {
     pub store: Store,
     pub observations: ObservationLog,
     fills: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// canonical key -> pre-0.4.1 legacy key, built once from metadata
+    /// so complete objects stored under a host variant / signed query
+    /// are found (and rekeyed) instead of wasted.
+    legacy_index: Mutex<Option<HashMap<String, String>>>,
     pub metrics: Metrics,
     cache_paused: AtomicBool,
     nightly: Mutex<NightlyStatus>,
@@ -92,6 +96,7 @@ impl AppState {
             store,
             observations,
             fills: Mutex::new(HashMap::new()),
+            legacy_index: Mutex::new(None),
             metrics,
             cache_paused: AtomicBool::new(runtime.cache_stopped),
             nightly: Mutex::new(nightly),
@@ -1143,9 +1148,16 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool
         return Err(invalid("prefetch host is not allowlisted"));
     }
     let key = CacheKey::new("microsoft", &host, &path, None);
-    if state.store.verify(&key)?.status == VerifyStatus::Verified
-        || state.store.get(&key)?.is_some()
-    {
+    let legacy = CacheKey::legacy_new("microsoft", &host, &path, None);
+    let already_complete = [&key, &legacy].iter().any(|k| {
+        state
+            .store
+            .peek_meta(k)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| meta.complete)
+    });
+    if already_complete {
         return Ok(false);
     }
     let request = Request {
@@ -1176,7 +1188,10 @@ fn head_upstream(
     path: &str,
 ) -> io::Result<(u16, HashMap<String, String>)> {
     let timeout = Duration::from_secs(config.upstream_timeout_seconds);
-    let addresses: Vec<_> = (host, config.upstream_port).to_socket_addrs()?.collect();
+    let connect_host = config.upstream_connect_host.as_deref().unwrap_or(host);
+    let addresses: Vec<_> = (connect_host, config.upstream_port)
+        .to_socket_addrs()?
+        .collect();
     let mut last_error = None;
     let mut upstream = None;
     for address in &addresses {
@@ -1341,6 +1356,7 @@ fn inventory_json(state: &AppState) -> serde_json::Value {
             let integrity = match item.actual_length {
                 None => "missing-data",
                 Some(actual) if actual != meta.length => "length-mismatch",
+                Some(_) if !meta.complete => "partial-hash-recorded",
                 Some(_) if meta.sha256.is_some() => "hash-recorded",
                 Some(_) => "legacy-unverified",
             };
@@ -1350,6 +1366,9 @@ fn inventory_json(state: &AppState) -> serde_json::Value {
                 "host": meta.host,
                 "path_and_query": meta.path_and_query,
                 "length": meta.length,
+                "stored_bytes": meta.stored_bytes(),
+                "complete": meta.complete,
+                "coverage_percent": meta.coverage_percent(),
                 "actual_length": item.actual_length,
                 "content_type": meta.content_type,
                 "etag": meta.etag,
@@ -1369,7 +1388,7 @@ fn inventory_json(state: &AppState) -> serde_json::Value {
         "cache_paused": state.cache_paused(),
         "objects": objects,
         "total_objects": items.len(),
-        "total_bytes": items.iter().map(|i| i.meta.length).sum::<u64>(),
+        "total_bytes": items.iter().map(|i| i.meta.stored_bytes()).sum::<u64>(),
     })
 }
 
@@ -1404,8 +1423,11 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
     }
     let inventory = state.store.inventory().unwrap_or_default();
     let cached_objects = inventory.len();
-    let cached_bytes: u64 = inventory.iter().map(|i| i.meta.length).sum();
-    let hashed_objects = inventory.iter().filter(|i| i.meta.sha256.is_some()).count();
+    let cached_bytes: u64 = inventory.iter().map(|i| i.meta.stored_bytes()).sum();
+    let hashed_objects = inventory
+        .iter()
+        .filter(|i| i.meta.sha256.is_some() || !i.meta.complete)
+        .count();
     let legacy_objects = cached_objects - hashed_objects;
     let pinned_objects = inventory.iter().filter(|i| i.meta.pinned).count();
     let length_mismatch_objects = inventory
@@ -1733,34 +1755,39 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
     }
 
     let key = CacheKey::new("microsoft", &host, &path, None);
+    let legacy_key = CacheKey::legacy_new("microsoft", &host, &path, None);
     // Paused caching is a full bypass for allowlisted hosts too: no HIT
     // is served and nothing new is stored; traffic passes upstream.
     let caching_active = candidate && !state.cache_paused();
     if caching_active && request.method == "GET" {
-        if let Some(sent) = try_serve_cached(stream, state, request, &key)? {
-            let _ = state.store.touch(&key);
+        if let Some((status, sent)) = try_serve_cached(stream, state, request, &key, &legacy_key)? {
             log(
-                state, &client, request, &host, &path, true, "HIT", 200, sent,
+                state, &client, request, &host, &path, true, "HIT", status, sent,
             );
             return Ok(());
         }
     }
 
-    // Coalesce simultaneous full-object fills. Followers wait, then re-check
-    // the completed object instead of downloading the same bytes again.
-    let fill_lock =
-        if caching_active && request.method == "GET" && request.header("range").is_none() {
-            Some(state.fill_lock(&key))
-        } else {
-            None
+    // Coalesce simultaneous fills of the same object/range. Followers
+    // wait, then re-check the cache instead of downloading the same
+    // bytes again. Distinct Delivery Optimization ranges use distinct
+    // locks, so parallel chunk downloads never serialize on each other.
+    let fill_lock = if caching_active && request.method == "GET" {
+        let lock_key = match request.header("range") {
+            Some(range) => CacheKey(format!("{}:{range}", key.as_str())),
+            None => key.clone(),
         };
+        Some(state.fill_lock(&lock_key))
+    } else {
+        None
+    };
     let _fill_guard = fill_lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
     if caching_active && request.method == "GET" {
-        if let Some(sent) = try_serve_cached(stream, state, request, &key)? {
+        if let Some((status, sent)) = try_serve_cached(stream, state, request, &key, &legacy_key)? {
             log(
-                state, &client, request, &host, &path, true, "HIT", 200, sent,
+                state, &client, request, &host, &path, true, "HIT", status, sent,
             );
             return Ok(());
         }
@@ -1817,29 +1844,125 @@ fn try_serve_cached(
     state: &AppState,
     request: &Request,
     key: &CacheKey,
-) -> io::Result<Option<u64>> {
-    // Verify length + SHA-256 of the complete object before serving any
-    // of it, including Range responses. A corrupt object is quarantined
-    // here and the caller falls through to a fresh upstream fetch, so
-    // corrupt bytes are never served to Windows.
-    let (outcome, file) = state.store.verify_and_open(key)?;
-    state.metrics.note_integrity(outcome.status);
-    let (Some(meta), Some(file)) = (outcome.meta, file) else {
-        return Ok(None);
-    };
-    let sent = serve_open_file(
-        stream,
-        &state.metrics,
-        file,
-        meta.length,
-        request.header("range"),
-        false,
-        meta.content_type
-            .as_deref()
-            .unwrap_or("application/octet-stream"),
-        "HIT",
-    )?;
-    Ok(Some(sent))
+    legacy_key: &CacheKey,
+) -> io::Result<Option<(u16, u64)>> {
+    // Canonical key first, then pre-0.4.1 legacy keys so complete
+    // objects stored under a host variant / signed query keep serving.
+    let mut candidates = vec![key.clone(), legacy_key.clone()];
+    if let Some(indexed) = legacy_index_lookup(state, key) {
+        if !candidates.contains(&indexed) {
+            candidates.push(indexed);
+        }
+    }
+    for candidate_key in &candidates {
+        let Some(meta) = state.store.peek_meta(candidate_key)? else {
+            if candidate_key != key {
+                legacy_index_forget(state, key);
+            }
+            continue;
+        };
+        let mut effective_key = candidate_key.clone();
+        if candidate_key != key && meta.complete {
+            // Migrate once: future requests hit the canonical key
+            // directly and metadata no longer carries signed params.
+            if state
+                .store
+                .rekey(
+                    candidate_key,
+                    key,
+                    &canonical_host(&meta.host),
+                    &redacted_path_and_query(&meta.path_and_query),
+                )
+                .unwrap_or(false)
+            {
+                effective_key = key.clone();
+            }
+            legacy_index_forget(state, key);
+        }
+        let meta = state
+            .store
+            .peek_meta(&effective_key)
+            .ok()
+            .flatten()
+            .unwrap_or(meta);
+        let range = match request.header("range") {
+            Some(header) => match parse_range(header, meta.length) {
+                Ok(range) => range,
+                // Unsatisfiable/malformed: let upstream answer, unless
+                // the object is complete and we can answer 416 exactly.
+                Err(_) if meta.complete => None,
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        if !meta.complete && range.is_none() {
+            // Partial coverage cannot answer a full GET (or a bad range).
+            continue;
+        }
+        // Verify before serving any byte: whole-object SHA-256 for
+        // complete objects, per-interval SHA-256 for partial ranges.
+        // Corrupt data is dropped/quarantined and the caller refetches.
+        let (outcome, file) = match range {
+            Some(range) if !meta.complete => state.store.verify_range(&effective_key, range)?,
+            _ => state.store.verify_and_open(&effective_key)?,
+        };
+        state.metrics.note_integrity(outcome.status);
+        let (Some(meta), Some(file)) = (outcome.meta, file) else {
+            continue;
+        };
+        let _ = state.store.touch(&effective_key);
+        let status = if request.header("range").is_some() {
+            206
+        } else {
+            200
+        };
+        let sent = serve_open_file(
+            stream,
+            &state.metrics,
+            file,
+            meta.length,
+            request.header("range"),
+            false,
+            meta.content_type
+                .as_deref()
+                .unwrap_or("application/octet-stream"),
+            "HIT",
+        )?;
+        return Ok(Some((status, sent)));
+    }
+    Ok(None)
+}
+
+fn legacy_index_lookup(state: &AppState, canonical: &CacheKey) -> Option<CacheKey> {
+    let mut index = state.legacy_index.lock().unwrap_or_else(|e| e.into_inner());
+    if index.is_none() {
+        let mut map = HashMap::new();
+        for meta in state.store.list().unwrap_or_default() {
+            if !meta.complete {
+                continue;
+            }
+            let computed = CacheKey::new("microsoft", &meta.host, &meta.path_and_query, None);
+            if computed.as_str() != meta.key {
+                map.insert(computed.as_str().to_owned(), meta.key.clone());
+            }
+        }
+        *index = Some(map);
+    }
+    index
+        .as_ref()
+        .and_then(|map| map.get(canonical.as_str()))
+        .map(|key| CacheKey(key.clone()))
+}
+
+fn legacy_index_forget(state: &AppState, canonical: &CacheKey) {
+    if let Some(map) = state
+        .legacy_index
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        map.remove(canonical.as_str());
+    }
 }
 
 fn parse_proxy_target(request: &Request) -> Result<(String, String), String> {
@@ -1880,7 +2003,10 @@ fn fetch_upstream(
 ) -> io::Result<(u16, u64, bool)> {
     let config = state.config();
     let timeout = Duration::from_secs(config.upstream_timeout_seconds);
-    let addresses: Vec<_> = (host, config.upstream_port).to_socket_addrs()?.collect();
+    let connect_host = config.upstream_connect_host.as_deref().unwrap_or(host);
+    let addresses: Vec<_> = (connect_host, config.upstream_port)
+        .to_socket_addrs()?
+        .collect();
     if addresses.is_empty() {
         return Err(invalid("upstream host did not resolve"));
     }
@@ -1930,13 +2056,27 @@ fn fetch_upstream(
         .get("content-encoding")
         .is_some_and(|v| !v.eq_ignore_ascii_case("identity"));
 
-    let can_store = cache_key.is_some()
+    // Store complete 200 bodies, and 206 Delivery Optimization chunks
+    // into the sparse object. An upstream that ignores Range and
+    // answers 200 stores the complete object as before.
+    let content_range = headers
+        .get("content-range")
+        .and_then(|value| parse_content_range(value));
+    let store_full = cache_key.is_some()
         && request.method == "GET"
-        && request.header("range").is_none()
         && status == 200
         && content_length.is_some()
         && !encoded
         && content_length.unwrap_or(0) <= config.quotas.microsoft_bytes;
+    let store_chunk = cache_key.is_some()
+        && request.method == "GET"
+        && status == 206
+        && !encoded
+        && content_range.is_some_and(|(range, total)| {
+            total <= config.quotas.microsoft_bytes
+                && content_length.map_or(true, |len| len == range.len())
+        });
+    let can_store = store_full || store_chunk;
     let mut temp_file = None;
     let mut temp_path = None;
     if can_store {
@@ -2023,30 +2163,46 @@ fn fetch_upstream(
 
     let mut stored = false;
     if let (Some(key), Some(temp_path)) = (cache_key, temp_path) {
-        if can_store && Some(sent) == content_length {
+        let template = ObjectMeta {
+            key: key.as_str().to_owned(),
+            service: "microsoft".to_owned(),
+            host: canonical_host(host),
+            path_and_query: redacted_path_and_query(path),
+            length: sent,
+            etag: headers.get("etag").cloned(),
+            last_modified: headers.get("last-modified").cloned(),
+            content_type: headers.get("content-type").cloned(),
+            created_at: 0,
+            last_accessed_at: 0,
+            pinned: false,
+            sha256: None,
+            verified_at: None,
+            complete: true,
+            intervals: Vec::new(),
+        };
+        if store_full && Some(sent) == content_length {
             if let Some(file) = temp_file.take() {
                 file.sync_all()?;
             }
-            state.store.commit_temp(
-                &temp_path,
-                ObjectMeta {
-                    key: key.as_str().to_owned(),
-                    service: "microsoft".to_owned(),
-                    host: host.to_owned(),
-                    path_and_query: redacted_path_and_query(path),
-                    length: sent,
-                    etag: headers.get("etag").cloned(),
-                    last_modified: headers.get("last-modified").cloned(),
-                    content_type: headers.get("content-type").cloned(),
-                    created_at: 0,
-                    last_accessed_at: 0,
-                    pinned: false,
-                    sha256: None,
-                    verified_at: None,
-                },
-            )?;
+            state.store.commit_temp(&temp_path, template)?;
             let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
             stored = true;
+        } else if store_chunk {
+            if let Some(file) = temp_file.take() {
+                file.sync_all()?;
+            }
+            let (range, total) = content_range.expect("checked by store_chunk");
+            if sent == range.len() {
+                stored = state
+                    .store
+                    .commit_chunk(&temp_path, template, total, range.start)
+                    .unwrap_or(false);
+                if stored {
+                    let _ = state.store.prune_to_quota(config.quotas.microsoft_bytes);
+                }
+            } else {
+                let _ = fs::remove_file(&temp_path);
+            }
         } else {
             let _ = fs::remove_file(temp_path);
         }

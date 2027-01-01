@@ -36,7 +36,7 @@ curl http://<cache-vm-ip>:8080/status
   health-check polling are not counted as cache use.
 - **HIT / MISS / hit rate:** HIT bytes came from the local cache. MISS means an
   allowlisted Microsoft request had to go upstream; `MISS-STORED` also saved
-  the complete object for later.
+  the object or Range chunk for later.
 - **Served from cache:** bytes sent to clients from stored Microsoft objects.
   This is also the estimated internet saving, because those bytes did not need
   to be downloaded again.
@@ -101,10 +101,14 @@ after the complete body arrived with the exact expected length. Before it is
 committed, its SHA-256 is computed (streaming, constant memory) and stored in
 the `.json` metadata with a verification timestamp.
 
-Before **every** HIT — including Range responses — the complete object is
-re-verified against its recorded length and SHA-256, and the verified file
-handle is what gets served. If verification fails, the object is moved to
-`quarantine/`, never served, and the request is fetched fresh from Microsoft.
+Before **every** HIT — including Range responses — the served bytes are
+re-verified against their recorded SHA-256 (whole object when complete,
+covering intervals for a partial Delivery Optimization object), and the
+verified file handle is what gets served. If verification fails, a complete
+object is moved to `quarantine/` and corrupt partial intervals are dropped;
+either way corrupt bytes are never served and the request is fetched fresh
+from Microsoft. Partial objects show stored/total bytes and coverage in the
+inventory and count toward quota/disk by covered bytes.
 Objects stored by older versions without a hash are hashed and backfilled on
 first use. Windows additionally verifies the signature/hash of update and
 driver packages itself, so there are two independent integrity layers.

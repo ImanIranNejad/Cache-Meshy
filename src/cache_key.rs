@@ -1,6 +1,13 @@
 use sha2::{Digest, Sha256};
 
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    // Delivery Optimization signed-URL parameters: they differ per
+    // client/session for the same file, so they must neither split the
+    // cache key nor leak into logs/metadata.
+    "p1",
+    "p2",
+    "p3",
+    "p4",
     "access_token",
     "auth",
     "expires",
@@ -28,11 +35,38 @@ impl CacheKey {
         path_and_query: &str,
         identity: Option<&ObjectIdentity>,
     ) -> Self {
+        Self::build(service, host, path_and_query, identity, true)
+    }
+
+    /// Key as computed before 0.4.1 (host variant kept, P1-P4 kept).
+    /// Used only as a read fallback so complete objects stored by older
+    /// versions keep serving instead of being wasted.
+    pub fn legacy_new(
+        service: &str,
+        host: &str,
+        path_and_query: &str,
+        identity: Option<&ObjectIdentity>,
+    ) -> Self {
+        Self::build(service, host, path_and_query, identity, false)
+    }
+
+    fn build(
+        service: &str,
+        host: &str,
+        path_and_query: &str,
+        identity: Option<&ObjectIdentity>,
+        canonical: bool,
+    ) -> Self {
+        let host = if canonical {
+            canonical_host(host)
+        } else {
+            crate::allowlist::normalize_host(host)
+        };
         let mut canonical = format!(
             "{}\n{}\n{}",
             service.to_ascii_lowercase(),
-            crate::allowlist::normalize_host(host),
-            canonical_path_and_query(path_and_query)
+            host,
+            canonical_path_and_query_with(path_and_query, canonical)
         );
         if let Some(identity) = identity {
             if let Some(length) = identity.content_length {
@@ -68,7 +102,23 @@ impl CacheKey {
     }
 }
 
+/// Microsoft serves the same Delivery Optimization file from several
+/// host variants (dl.*, tlu.dl.*, msedge.b.tlu.dl.*, ...). For cache-key
+/// purposes they are one host; the allowlist still checks the original.
+pub fn canonical_host(host: &str) -> String {
+    let host = crate::allowlist::normalize_host(host);
+    if host == "dl.delivery.mp.microsoft.com" || host.ends_with(".dl.delivery.mp.microsoft.com") {
+        "dl.delivery.mp.microsoft.com".to_owned()
+    } else {
+        host
+    }
+}
+
 pub fn canonical_path_and_query(input: &str) -> String {
+    canonical_path_and_query_with(input, true)
+}
+
+fn canonical_path_and_query_with(input: &str, strip_signed: bool) -> String {
     let (path, query) = input.split_once('?').unwrap_or((input, ""));
     let mut segments: Vec<&str> = Vec::new();
     for segment in path.split('/') {
@@ -90,7 +140,10 @@ pub fn canonical_path_and_query(input: &str) -> String {
         .filter(|pair| !pair.is_empty())
         .filter_map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if SENSITIVE_QUERY_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+            let lowered = key.to_ascii_lowercase();
+            if SENSITIVE_QUERY_KEYS.contains(&lowered.as_str())
+                && (strip_signed || !matches!(lowered.as_str(), "p1" | "p2" | "p3" | "p4"))
+            {
                 None
             } else {
                 Some((key.to_owned(), value.to_owned()))
@@ -154,6 +207,50 @@ mod tests {
             None,
         );
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn delivery_variants_and_signed_params_share_one_key() {
+        let a = CacheKey::new(
+            "microsoft",
+            "tlu.dl.delivery.mp.microsoft.com",
+            "/filestreamingservice/files/abc?P1=111&P2=404&P3=2&P4=aaa%3d",
+            None,
+        );
+        let b = CacheKey::new(
+            "microsoft",
+            "msedge.b.tlu.dl.delivery.mp.microsoft.com",
+            "/filestreamingservice/files/abc?p4=bbb&p1=222&P3=2&p2=404",
+            None,
+        );
+        let c = CacheKey::new(
+            "microsoft",
+            "dl.delivery.mp.microsoft.com",
+            "/filestreamingservice/files/abc",
+            None,
+        );
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(
+            canonical_host("TLU.DL.Delivery.MP.Microsoft.com:80"),
+            "dl.delivery.mp.microsoft.com"
+        );
+        assert_eq!(
+            canonical_host("download.windowsupdate.com"),
+            "download.windowsupdate.com"
+        );
+        // Legacy keys differ, which is why the read fallback exists.
+        assert_ne!(
+            a,
+            CacheKey::legacy_new(
+                "microsoft",
+                "tlu.dl.delivery.mp.microsoft.com",
+                "/filestreamingservice/files/abc?P1=111&P2=404&P3=2&P4=aaa%3d",
+                None,
+            )
+        );
+        let redacted = redacted_path_and_query("/f?P1=1&P4=secret&x=2");
+        assert_eq!(redacted, "/f?P1=REDACTED&P4=REDACTED&x=2");
     }
 
     #[test]

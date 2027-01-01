@@ -80,7 +80,16 @@ pub fn dir_size_bounded(root: &Path, max_entries: usize) -> u64 {
                 }
             }
         } else if metadata.is_file() {
-            total = total.saturating_add(metadata.len());
+            // Partial cache objects are sparse files: count allocated
+            // blocks, not the apparent length with its holes.
+            #[cfg(unix)]
+            let size = {
+                use std::os::unix::fs::MetadataExt;
+                metadata.len().min(metadata.blocks().saturating_mul(512))
+            };
+            #[cfg(not(unix))]
+            let size = metadata.len();
+            total = total.saturating_add(size);
         }
     }
     total

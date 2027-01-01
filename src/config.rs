@@ -124,6 +124,10 @@ pub struct Config {
     pub upstream_timeout_seconds: u64,
     /// Normally 80. A different value is useful only for local tests.
     pub upstream_port: u16,
+    /// Connect to this host instead of resolving the request host.
+    /// Local tests only; the Host header still carries the real host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_connect_host: Option<String>,
     pub quotas: Quotas,
     pub background_downloads: BackgroundDownloads,
     #[serde(default = "legacy_setup_completed")]
@@ -154,6 +158,7 @@ impl Default for Config {
             unknown_host_policy: UnknownHostPolicy::Passthrough,
             upstream_timeout_seconds: 30,
             upstream_port: 80,
+            upstream_connect_host: None,
             quotas: Quotas::default(),
             background_downloads: BackgroundDownloads::default(),
             setup_completed: true,

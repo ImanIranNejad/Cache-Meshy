@@ -59,6 +59,28 @@ pub fn parse_range(header: &str, total: u64) -> Result<Option<ByteRange>, String
     Ok(Some(range))
 }
 
+/// Parse a `Content-Range: bytes <start>-<end>/<total>` response header.
+/// Returns None for a missing/unknown total (`*`) or anything malformed,
+/// in which case the chunk must not be stored.
+pub fn parse_content_range(header: &str) -> Option<(ByteRange, u64)> {
+    let value = header.trim().strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let total: u64 = total.trim().parse().ok()?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if total == 0 || start > end || end >= total {
+        return None;
+    }
+    Some((
+        ByteRange {
+            start,
+            end_inclusive: end,
+        },
+        total,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +98,17 @@ mod tests {
         assert_eq!(parse_range("bytes=-3", 10).unwrap().unwrap().start, 7);
         assert!(parse_range("bytes=10-", 10).is_err());
         assert!(parse_range("bytes=0-1,3-4", 10).is_err());
+    }
+
+    #[test]
+    fn parses_content_range() {
+        let (range, total) = parse_content_range("bytes 262144-524287/1048576").unwrap();
+        assert_eq!(range.start, 262144);
+        assert_eq!(range.len(), 262144);
+        assert_eq!(total, 1048576);
+        assert!(parse_content_range("bytes 0-9/*").is_none());
+        assert!(parse_content_range("bytes 9-0/10").is_none());
+        assert!(parse_content_range("bytes 0-10/10").is_none());
+        assert!(parse_content_range("garbage").is_none());
     }
 }
