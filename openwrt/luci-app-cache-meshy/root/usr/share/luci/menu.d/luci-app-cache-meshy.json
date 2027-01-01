@@ -1,0 +1,1 @@
+{"admin/services/cache-meshy":{"title":"Cache-Meshy","order":60,"action":{"type":"view","path":"cache-meshy/settings"},"depends":{"acl":["luci-app-cache-meshy"],"uci":{"cache-meshy":true}}}}

@@ -5,6 +5,7 @@
 - [Software repository](software-repository.md)
 - [Microsoft cache modes](microsoft-cache.md)
 - [Router guide](router.md)
+- [MeshyGate on OpenWrt](openwrt.md)
 - [Phase-0 test](phase0.md)
 - [Monitoring panel](monitoring.md)
 - [Operations, backup, rollback and troubleshooting](operations.md)

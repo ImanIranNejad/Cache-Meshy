@@ -1,0 +1,33 @@
+#!/bin/sh
+# Probe the cache; fail-open (remove steering) after fail_threshold
+# consecutive failures, restore after recover_threshold successes.
+. /usr/libexec/cache-meshy/common.sh
+fails=0; oks=0
+while :; do
+	interval=$(cm_cfg health_interval 15); fail_t=$(cm_cfg fail_threshold 3); rec_t=$(cm_cfg recover_threshold 2)
+	cache_ip=$(cm_cfg cache_ip 192.168.1.118); panel_port=$(cm_cfg panel_port 8080)
+	fail_open=$(cm_cfg fail_open 1)
+	cm_state_set last_check "$(date +%s)"
+	if cm_healthy "$cache_ip" "$panel_port"; then
+		oks=$((oks+1)); fails=0; cm_state_set healthy 1
+		if [ "$(cm_state_get steering)" = off ] && [ "$oks" -ge "$rec_t" ]; then
+			logger -t cache-meshy "cache healthy again, restoring steering"
+			/usr/libexec/cache-meshy/apply
+		fi
+	else
+		fails=$((fails+1)); oks=0; cm_state_set healthy 0
+		if [ "$fail_open" = 1 ] && [ "$fails" -ge "$fail_t" ] && [ "$(cm_state_get steering)" != off ]; then
+			logger -t cache-meshy "cache unreachable, fail-open: steering removed"
+			/usr/libexec/cache-meshy/apply --disable
+		fi
+	fi
+	# Optional heartbeat to the cache panel (token file, never UCI).
+	token_file=/etc/cache-meshy/token
+	if [ -r "$token_file" ]; then
+		token=$(cat "$token_file")
+		wget -q -T 3 -O /dev/null --header="X-Cache-Meshy-Token: $token" --header="X-Cache-Meshy-Request: meshygate" --header="Content-Type: application/json" \
+			--post-data="{\"router_ip\":\"$(cm_lan_ip)\",\"healthy\":$(cm_state_get healthy | grep -q 1 && echo true || echo false),\"steering\":\"$(cm_state_get steering)\"}" \
+			"http://$cache_ip:$panel_port/api/router/heartbeat" 2>/dev/null
+	fi
+	sleep "$interval"
+done

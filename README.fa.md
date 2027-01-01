@@ -98,3 +98,13 @@ curl http://127.0.0.1:8080/api/metrics
 ‏هنوز خیلی دور است و تا آن وقت عدد نسخه الکی بالا نمی‌رود.
 
 ‏[معماری و وضعیت](docs/fa/architecture.md) را ببین.
+
+## MeshyGate (OpenWrt)
+
+هدایت دانلودهای مایکروسافت به کش از روتر OpenWrt، با صفحه LuCI، fail-open هنگام قطع کش و بدون گرفتن DNS:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/openwrt/install-openwrt.sh | sh
+```
+
+بعد در LuCI به Services -> Cache-Meshy بروید. راهنمای کامل: [docs/fa/openwrt.md](docs/fa/openwrt.md).

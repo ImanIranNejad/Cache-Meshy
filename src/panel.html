@@ -399,7 +399,7 @@ pushHist('cpu',d.cpu&&d.cpu.percent);pushHist('ram',d.memory&&d.memory.percent);
 pushHist('netRx',d.network&&d.network.rx_bps);pushHist('netTx',d.network&&d.network.tx_bps);
 pushHist('diskR',d.disk_io&&d.disk_io.read_bps);pushHist('diskW',d.disk_io&&d.disk_io.write_bps);
 const pill=(k,v)=>v==null||v===''?'':`<span class="sys-pill">${esc(k)} <b class="ltr">${esc(String(v))}</b></span>`;
-$('sysStrip').innerHTML=pill('Host',d.hostname)+pill('OS',d.os)+pill('Kernel',d.kernel)
+$('sysStrip').innerHTML=pill('MeshyGate',lastData&&lastData.router?((lastData.router.router_ip||'')+' '+(lastData.router.steering||'')):'')+pill('Host',d.hostname)+pill('OS',d.os)+pill('Kernel',d.kernel)
 +pill(L.sysUptime,fmtDur(d.uptime_seconds))
 +pill(L.loadAvg,d.load?[d.load.one,d.load.five,d.load.fifteen].map(x=>x==null?'–':Number(x).toFixed(2)).join(' / '):null)
 +(d.thermal_c!=null?pill(L.thermal,Number(d.thermal_c).toFixed(0)+' °C'):'')

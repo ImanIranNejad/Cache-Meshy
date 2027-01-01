@@ -1,0 +1,1 @@
+{"luci-app-cache-meshy":{"description":"MeshyGate Cache-Meshy steering","read":{"uci":["cache-meshy"],"ubus":{"cache-meshy":["status","clients","test_cache"]}},"write":{"uci":["cache-meshy"],"ubus":{"cache-meshy":["restart"]}}}}

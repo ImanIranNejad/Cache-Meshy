@@ -113,3 +113,13 @@ its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
 See [architecture and status](docs/en/architecture.md).
+
+## MeshyGate (OpenWrt)
+
+Steer Microsoft downloads to the cache from your OpenWrt router with a LuCI page, health-check fail-open and no DNS takeover:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/openwrt/install-openwrt.sh | sh
+```
+
+Then LuCI -> Services -> Cache-Meshy. Full guide: [docs/en/openwrt.md](docs/en/openwrt.md).

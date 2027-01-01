@@ -79,6 +79,8 @@ pub struct AppState {
     /// object's metadata per chunk. In-flight reservations cover the
     /// staleness window; post-commit pruning still enforces the cap.
     usage_cache: Mutex<Option<(Instant, u64)>>,
+    /// Last MeshyGate (OpenWrt) heartbeat, if the router reports in.
+    router_heartbeat: Mutex<Option<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,6 +147,7 @@ impl AppState {
             reserved_bytes: Arc::new(Mutex::new(0)),
             nightly_retry_after: AtomicU64::new(0),
             usage_cache: Mutex::new(None),
+            router_heartbeat: Mutex::new(None),
         }
     }
 
@@ -787,6 +790,24 @@ fn handle_management(
         }
         ("GET", "/api/cache") => send_json(stream, 200, &inventory_json(state), false),
         ("GET", "/api/system") => send_json(stream, 200, &crate::system::system_json(), false),
+        ("GET", "/api/router") => send_json(
+            stream,
+            200,
+            &serde_json::json!({ "router": state.router_heartbeat.lock().unwrap().clone() }),
+            false,
+        ),
+        ("POST", "/api/router/heartbeat") => {
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or(serde_json::json!({}));
+            let clean = serde_json::json!({
+                "router_ip": body.get("router_ip").and_then(|v| v.as_str()).unwrap_or("").chars().take(45).collect::<String>(),
+                "healthy": body.get("healthy").and_then(|v| v.as_bool()).unwrap_or(false),
+                "steering": body.get("steering").and_then(|v| v.as_str()).unwrap_or("").chars().take(16).collect::<String>(),
+                "seen_at": crate::store::now(),
+            });
+            *state.router_heartbeat.lock().unwrap() = Some(clean);
+            send_json(stream, 200, &serde_json::json!({"ok": true}), false)
+        }
         ("POST", "/api/cache/pause") => {
             state.set_cache_paused(true);
             send_json(
@@ -2220,6 +2241,10 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
             serde_json::json!(snapshot.counters.miss_reasons),
         );
         object.insert("nightly".to_owned(), nightly_json(state));
+        object.insert(
+            "router".to_owned(),
+            state.router_heartbeat.lock().unwrap().clone().unwrap_or(serde_json::Value::Null),
+        );
         object.insert(
             "integrity".to_owned(),
             serde_json::json!({

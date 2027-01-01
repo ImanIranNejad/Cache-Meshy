@@ -1,0 +1,53 @@
+#!/bin/sh
+# Regenerate dnsmasq nftset + fw4 steering from UCI. Idempotent.
+# Steering model: DNS answers only populate an nft set (no DNS takeover,
+# answers unchanged); fw4 DNATs LAN tcp/80 to set IPs toward the cache,
+# SNAT forces the return path via the router. Fail-open removes DNAT.
+. /usr/libexec/cache-meshy/common.sh
+NFT=/etc/nftables.d/30-cache-meshy.nft
+DNS=/etc/dnsmasq.d/cache-meshy.conf
+disable_all() {
+	rm -f "$NFT" "$DNS"
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	cm_state_set steering off
+}
+[ "$1" = --disable ] && { disable_all; exit 0; }
+enabled=$(cm_cfg enabled 0); cache_ip=$(cm_cfg cache_ip 192.168.1.118)
+cache_port=$(cm_cfg cache_port 80); panel_port=$(cm_cfg panel_port 8080)
+lan_ip=$(cm_lan_ip)
+[ "$enabled" = 1 ] || { disable_all; exit 0; }
+cm_valid_ip "$cache_ip" || { logger -t cache-meshy "invalid cache_ip: $cache_ip"; exit 1; }
+[ "$cache_ip" != "$lan_ip" ] || { logger -t cache-meshy "cache_ip equals router LAN IP"; exit 1; }
+case "$cache_port" in *[!0-9]*|'') logger -t cache-meshy "invalid cache_port"; exit 1;; esac
+mkdir -p /etc/nftables.d /etc/dnsmasq.d
+# dnsmasq: populate set from answers for the configured domains only.
+: > "$DNS.tmp"
+for d in $(cm_domains); do
+	cm_valid_domain "$d" || { logger -t cache-meshy "skipping invalid domain: $d"; continue; }
+	echo "nftset=/$d/4#inet#fw4#cache_meshy_v4" >> "$DNS.tmp"
+done
+# fw4 include: set + DNAT/SNAT chains. Cache itself is exempt (no loop).
+cat > "$NFT.tmp" <<EOF
+set cache_meshy_v4 { type ipv4_addr; flags timeout; timeout 1h; }
+chain cache_meshy_dstnat {
+	type nat hook prerouting priority dstnat - 5; policy accept;
+	ip saddr $cache_ip return
+	ip daddr @cache_meshy_v4 tcp dport 80 counter dnat ip to $cache_ip:$cache_port
+}
+chain cache_meshy_srcnat {
+	type nat hook postrouting priority srcnat - 5; policy accept;
+	ip daddr $cache_ip tcp dport $cache_port counter snat ip to $lan_ip
+}
+EOF
+changed=0
+cmp -s "$DNS.tmp" "$DNS" || { mv "$DNS.tmp" "$DNS"; changed=1; }
+cmp -s "$NFT.tmp" "$NFT" || { mv "$NFT.tmp" "$NFT"; changed=1; }
+rm -f "$DNS.tmp" "$NFT.tmp"
+if [ "$changed" = 1 ]; then
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	logger -t cache-meshy "steering applied toward $cache_ip:$cache_port"
+fi
+cm_state_set steering on
+cm_state_set cache_ip "$cache_ip"

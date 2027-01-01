@@ -1,0 +1,41 @@
+#!/bin/sh
+# rpcd/ubus backend: status, clients, restart, test_cache.
+. /usr/libexec/cache-meshy/common.sh
+case "$1" in
+list)
+	cat <<'JSON'
+{"status":{},"clients":{},"restart":{},"test_cache":{}}
+JSON
+	;;
+call)
+	case "$2" in
+	status)
+		cache_ip=$(cm_cfg cache_ip 192.168.1.118)
+		set_size=$(nft list set inet fw4 cache_meshy_v4 2>/dev/null | grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+\.[0-9]\+' | wc -l)
+		counters=$(nft list chain inet fw4 cache_meshy_dstnat 2>/dev/null | sed -n 's/.*counter packets \([0-9]*\) bytes \([0-9]*\).*/\1 \2/p' | head -1)
+		printf '{"enabled":%s,"healthy":%s,"steering":"%s","cache_ip":"%s","set_size":%s,"packets":%s,"bytes":%s,"last_check":%s}\n' \
+			"$(cm_cfg enabled 0)" "$(cm_state_get healthy || echo 0)" "$(cm_state_get steering || echo off)" \
+			"$cache_ip" "$set_size" "$(echo $counters | cut -d' ' -f1 | grep . || echo 0)" \
+			"$(echo $counters | cut -d' ' -f2 | grep . || echo 0)" "$(cm_state_get last_check || echo 0)"
+		;;
+	clients)
+		printf '{"clients":['; first=1
+		while read -r expiry mac ip host rest; do
+			[ -n "$ip" ] || continue
+			[ $first = 1 ] || printf ','; first=0
+			printf '{"ip":"%s","mac":"%s","hostname":"%s"}' "$ip" "$mac" "$(echo "$host" | tr -d '"\\')"
+		done < /tmp/dhcp.leases 2>/dev/null
+		printf ']}\n'
+		;;
+	restart)
+		/etc/init.d/cache-meshy restart >/dev/null 2>&1
+		echo '{"result":"restarted"}'
+		;;
+	test_cache)
+		cache_ip=$(cm_cfg cache_ip 192.168.1.118); panel_port=$(cm_cfg panel_port 8080)
+		if cm_healthy "$cache_ip" "$panel_port"; then echo '{"reachable":true}'; else echo '{"reachable":false}'; fi
+		;;
+	*) echo '{"error":"unknown method"}';;
+	esac
+	;;
+esac

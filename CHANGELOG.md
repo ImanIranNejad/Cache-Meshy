@@ -9,6 +9,21 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.7.0
+
+### Added
+- MeshyGate, the OpenWrt companion app in `openwrt/`: script-only
+  `cache-meshy-router` + `luci-app-cache-meshy` packages (PKGARCH=all,
+  SDK Makefiles), UCI config, procd service, LuCI page (enable/disable,
+  cache IP/ports, domains, health settings, live status, LAN clients,
+  test/restart, Persian translations), dnsmasq-full nftset + fw4
+  DNAT/SNAT steering with no DNS takeover, health-check fail-open with
+  hysteresis, and a one-line installer for OpenWrt 25.12 (apk) and
+  24.10 (opkg). Optional token heartbeat to the cache panel
+  (`POST /api/router/heartbeat`, shown in the Server view). Docs:
+  `docs/en/openwrt.md`, `docs/fa/openwrt.md`. Honest limit: built
+  .apk/.ipk not yet verified on a device; script install is primary.
+
 ## 0.6.6
 
 ### Fixed
