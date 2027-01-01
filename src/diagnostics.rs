@@ -57,6 +57,25 @@ fn log_tail(path: &Path, lines: usize) -> String {
         Err(error) => return format!("(observation log unavailable: {error})\n"),
     };
     let start = length.saturating_sub(MAX_LOG_BYTES);
+    // Absolute position of legacy lines (no `seq` field) is their
+    // 1-based line number in the whole file, so count newlines in
+    // the part before the tail window.
+    let mut lines_before: u64 = 0;
+    if start > 0 {
+        let mut remaining = start;
+        let mut chunk = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len() as u64) as usize;
+            match file.read(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(read) => {
+                    lines_before += chunk[..read].iter().filter(|&&b| b == b'\n').count() as u64;
+                    remaining -= read as u64;
+                }
+                Err(error) => return format!("(observation log unavailable: {error})\n"),
+            }
+        }
+    }
     if let Err(error) = file.seek(SeekFrom::Start(start)) {
         return format!("(observation log unavailable: {error})\n");
     }
@@ -76,9 +95,20 @@ fn log_tail(path: &Path, lines: usize) -> String {
         out.push_str("(log tail truncated to the last 4 MiB)\n");
     }
     let shown = &tail[skip..];
-    let width = shown.len().to_string().len();
-    for (index, line) in shown.iter().enumerate() {
-        out.push_str(&format!("{:>width$}: {line}\n", index + 1));
+    // Each line is prefixed with its persistent sequence number:
+    // newer events have higher numbers, matching the panel. Legacy
+    // lines without `seq` use their absolute position in the file.
+    let first_position = lines_before + skip as u64 + 1;
+    let numbers: Vec<u64> = shown
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            crate::observation::extract_seq(line).unwrap_or(first_position + index as u64)
+        })
+        .collect();
+    let width = numbers.iter().max().map_or(1, |n| n.to_string().len());
+    for (number, line) in numbers.iter().zip(shown.iter()) {
+        out.push_str(&format!("{number:>width$}: {line}\n"));
     }
     if out.is_empty() {
         out.push_str("(observation log is empty)\n");
@@ -167,6 +197,30 @@ mod tests {
             !bundle.contains("super-secret-token-value"),
             "token leaked into diagnostics bundle"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_lines_show_seq_and_legacy_position() {
+        let root = std::env::temp_dir().join(format!(
+            "cache-meshy-diagnostics-seq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("observations.jsonl"),
+            "{\"timestamp\":1}\n{\"timestamp\":2}\n{\"seq\":7,\"timestamp\":3}\n{\"seq\":8,\"timestamp\":4}\n",
+        )
+        .unwrap();
+        let config = config_with_token(&root);
+        let bundle = build_bundle(&config, &serde_json::json!({}), 0, 2);
+        // Only the last two lines, with their real seq numbers.
+        assert!(bundle.contains("7: {\"seq\":7"), "{bundle}");
+        assert!(bundle.contains("8: {\"seq\":8"), "{bundle}");
+        let bundle = build_bundle(&config, &serde_json::json!({}), 0, 500);
+        assert!(bundle.contains("1: {\"timestamp\":1}"), "{bundle}");
+        assert!(bundle.contains("2: {\"timestamp\":2}"), "{bundle}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

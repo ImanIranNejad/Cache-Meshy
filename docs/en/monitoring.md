@@ -85,9 +85,14 @@ Available controls (all on the management listener, all token-protected when
   one text file (`cache-meshy-diagnostics-<timestamp>.txt`) with the
   version, effective settings with secrets redacted, the metrics JSON
   and the last 500 observation-log lines (`?lines=` up to 5000),
-  each prefixed with its line number. The activity log itself has a
-  Line column: the newest event is line 1, and a row keeps its
-  number under the result filter and search.
+  each prefixed with its sequential event number (`seq`). Every new
+  event gets the next number, so newer logs always have higher
+  numbers; the activity log's Seq column shows the newest event at
+  the top with the largest number, and a row keeps its number under
+  the result filter and search. Numbering is persistent: it
+  survives restarts and stats resets, legacy log lines without
+  `seq` are numbered by their position in the file, and numbering
+  continues after them.
   Same token auth as the other APIs; a missing log becomes a clear
   section inside the file, and the bundle is size-capped. This is the
   file to send when reporting a MISS/ERROR problem — no shell needed.

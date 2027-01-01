@@ -68,6 +68,10 @@ pub struct HostMetrics {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityEvent {
+    /// Persistent monotonic sequence number (see Observation::seq).
+    /// Legacy persisted events have 0 and are backfilled on load.
+    #[serde(default)]
+    pub seq: u64,
     pub timestamp: u64,
     pub client: String,
     pub method: String,
@@ -130,6 +134,10 @@ pub struct Counters {
     /// redownload loop is visible instead of a bare MISS count.
     #[serde(default)]
     pub miss_reasons: BTreeMap<String, u64>,
+    /// Last sequence number handed out. Persisted so numbering keeps
+    /// increasing across restarts; a stats reset keeps it.
+    #[serde(default)]
+    pub last_seq: u64,
     pub recent_events: Vec<ActivityEvent>,
 }
 
@@ -160,10 +168,23 @@ impl Drop for ActiveGuard<'_> {
 
 impl Metrics {
     pub fn load(path: PathBuf) -> Self {
-        let counters = fs::read(&path)
+        let mut counters: Counters = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        // Legacy state (before 0.6.2) has no seq: the recent events are
+        // the tail of total_requests, so number them ending there and
+        // continue after it. Never renumber events that have a seq.
+        if counters.last_seq == 0 {
+            counters.last_seq = counters.total_requests;
+        }
+        let len = counters.recent_events.len() as u64;
+        let base = counters.last_seq.saturating_sub(len);
+        for (index, event) in counters.recent_events.iter_mut().enumerate() {
+            if event.seq == 0 {
+                event.seq = base + index as u64 + 1;
+            }
+        }
         Self {
             path,
             started_at: now(),
@@ -258,8 +279,34 @@ impl Metrics {
         compute_live_rates(&samples)
     }
 
-    pub fn record(&self, event: ActivityEvent, candidate: bool) {
+    /// Raise the sequence floor (startup reconciliation with the
+    /// observation log) so a number is never reused.
+    pub fn ensure_last_seq_at_least(&self, floor: u64) {
         let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if counters.last_seq < floor {
+            counters.last_seq = floor;
+        }
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_seq
+    }
+
+    /// Record an event, assigning the next sequence number when the
+    /// caller did not supply one. Returns the event's seq so the same
+    /// number can be written to the observation log.
+    pub fn record(&self, mut event: ActivityEvent, candidate: bool) -> u64 {
+        let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if event.seq == 0 {
+            counters.last_seq += 1;
+            event.seq = counters.last_seq;
+        } else {
+            counters.last_seq = counters.last_seq.max(event.seq);
+        }
+        let seq = event.seq;
         counters.total_requests += 1;
         counters.last_activity_at = event.timestamp;
         if let Some(reason) = &event.miss_reason {
@@ -342,6 +389,7 @@ impl Metrics {
         if let Err(error) = self.persist(&counters) {
             eprintln!("cannot persist metrics: {error}");
         }
+        seq
     }
 
     /// Account a nightly prefetch download. It is not a client
@@ -403,7 +451,13 @@ impl Metrics {
 
     pub fn reset(&self) {
         let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
-        *counters = Counters::default();
+        // Sequence numbers keep increasing across a stats reset, so a
+        // log line number always identifies one event.
+        let last_seq = counters.last_seq;
+        *counters = Counters {
+            last_seq,
+            ..Counters::default()
+        };
         if let Err(error) = self.persist(&counters) {
             eprintln!("cannot persist metrics: {error}");
         }
@@ -505,6 +559,7 @@ mod tests {
 
     fn event(result: &str, bytes: u64) -> ActivityEvent {
         ActivityEvent {
+            seq: 0,
             timestamp: 123,
             client: "192.168.1.20:1234".to_owned(),
             method: "GET".to_owned(),
@@ -540,6 +595,60 @@ mod tests {
         assert_eq!(snapshot.total_local_bytes_served, 65);
         assert_eq!(snapshot.recent_events.len(), 4);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seq_increases_and_survives_restart_and_reset() {
+        let root = std::env::temp_dir().join(format!("cache-meshy-seq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("metrics.json");
+        {
+            let metrics = Metrics::load(path.clone());
+            assert_eq!(metrics.record(event("HIT", 1), true), 1);
+            assert_eq!(metrics.record(event("HIT", 1), true), 2);
+        }
+        let metrics = Metrics::load(path.clone());
+        assert_eq!(metrics.record(event("HIT", 1), true), 3);
+        let seqs: Vec<u64> = metrics
+            .snapshot()
+            .recent_events
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(seqs, vec![3, 2, 1], "newest has the highest number");
+        metrics.reset();
+        assert_eq!(metrics.record(event("HIT", 1), true), 4);
+        // Startup reconciliation with a longer observation log.
+        metrics.ensure_last_seq_at_least(100);
+        assert_eq!(metrics.record(event("HIT", 1), true), 101);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_events_are_backfilled_by_order() {
+        let root = std::env::temp_dir().join(format!("cache-meshy-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("metrics.json");
+        // Pre-0.6.2 state: no last_seq, recent events without seq.
+        fs::write(
+            &path,
+            r#"{"total_requests":10,"recent_events":[
+              {"timestamp":1,"client":"a","method":"GET","host":"h","path_and_query":"/1","result":"HIT","status":200,"bytes_sent":1},
+              {"timestamp":2,"client":"a","method":"GET","host":"h","path_and_query":"/2","result":"HIT","status":200,"bytes_sent":1}
+            ]}"#,
+        )
+        .unwrap();
+        let metrics = Metrics::load(path);
+        let seqs: Vec<u64> = metrics
+            .snapshot()
+            .recent_events
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(seqs, vec![10, 9]);
+        assert_eq!(metrics.record(event("HIT", 1), true), 11);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

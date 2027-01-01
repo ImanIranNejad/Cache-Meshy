@@ -102,6 +102,10 @@ impl AppState {
         let store = Store::new(config.cache_dir.clone());
         let observations = ObservationLog::new(config.observation_log.clone());
         let metrics = Metrics::load(config.metrics_path.clone());
+        // Never reuse a log number: continue after both the persisted
+        // metrics sequence and whatever the observation log implies
+        // (legacy lines count by position).
+        metrics.ensure_last_seq_at_least(ObservationLog::existing_max_seq(&config.observation_log));
         let runtime_state_path = config
             .metrics_path
             .parent()
@@ -2541,6 +2545,7 @@ fn record_software(
 ) {
     state.metrics.record(
         ActivityEvent {
+            seq: 0,
             timestamp: now(),
             client: stream
                 .peer_addr()
@@ -3868,7 +3873,8 @@ fn log(
     miss: Option<&MissInfo>,
     error: Option<&str>,
 ) {
-    let observation = Observation {
+    let mut observation = Observation {
+        seq: 0,
         timestamp: now(),
         client: client.to_owned(),
         method: request.method.clone(),
@@ -3883,8 +3889,9 @@ fn log(
         coverage_percent: miss.and_then(|info| info.coverage_percent),
         error: error.map(str::to_owned),
     };
-    state.metrics.record(
+    observation.seq = state.metrics.record(
         ActivityEvent {
+            seq: 0,
             timestamp: observation.timestamp,
             client: observation.client.clone(),
             method: observation.method.clone(),

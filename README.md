@@ -41,7 +41,7 @@ curl http://127.0.0.1:8080/api/metrics
 
 Control panel: `http://<cache-vm-ip>:8080/` — live use, HIT/MISS, bytes
 cached/served/fetched, storage and integrity status, top hosts, a scrollable
-activity log with line numbers and a one-click diagnostic-log download (version, redacted
+activity log with sequential event numbers (newer events have higher numbers) and a one-click diagnostic-log download (version, redacted
 settings, metrics and the observation-log tail in one text file), a
 searchable cached-files table and cache controls
 (pause/resume, verify, pin, delete, prune, clear) in Persian or English, dark
@@ -82,7 +82,7 @@ Implemented and tested locally:
 - Observation JSONL logs with signed-query redaction, miss reasons and
   upstream error detail; one-click diagnostic bundle download from the
   panel (`GET /api/diagnostics/download`, token-protected, secrets
-  redacted, bounded size, log lines numbered).
+  redacted, bounded size, log lines prefixed with their sequential event number).
 - Windows Update download shards share one cache key per path, validator
   changes no longer wipe partial coverage, stale objects revalidate
   instead of redownloading, and upstream connects try IPv4 first

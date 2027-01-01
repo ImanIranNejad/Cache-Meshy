@@ -9,6 +9,19 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.6.2
+
+### Fixed
+- Log numbering is now a persistent monotonic sequence: every new
+  event gets the next number, so newer logs always have higher
+  numbers (the newest event is at the top of the panel with the
+  largest number), instead of the newest event being line 1. The
+  same `seq` appears in the panel activity log, each
+  `observations.jsonl` line and the diagnostic download. Numbering
+  survives restarts and stats resets; legacy lines without `seq`
+  are numbered by their position in the file and numbering
+  continues after them.
+
 ## 0.6.1
 
 ### Added
