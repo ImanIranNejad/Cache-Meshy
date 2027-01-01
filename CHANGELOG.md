@@ -4,6 +4,12 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.2
+
+### Fixed
+- Disk usage bar legend swatch reused the layout class name and stretched
+  vertically; renamed so the bar and legend stay in their box.
+
 ## 0.5.1
 
 ### Fixed

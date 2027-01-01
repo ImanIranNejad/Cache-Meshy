@@ -1,6 +1,6 @@
 [package]
 name = "cache-meshy"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 rust-version = "1.75"
 description = "LAN cache for Microsoft downloads and selected software installers"

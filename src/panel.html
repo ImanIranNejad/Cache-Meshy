@@ -39,8 +39,8 @@ h2{font-size:15px;margin:0}.section-head{display:flex;justify-content:space-betw
 .label,.hint{color:var(--muted);font-size:12px}.value{font-size:23px;font-weight:800;margin-block:4px}
 .accent{color:var(--accent)}.good{color:var(--good)}.warn{color:var(--warn)}.bad{color:var(--bad)}a{color:var(--accent)}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start}
-.bar,.stackbar{display:flex;height:9px;min-height:9px;max-height:9px;flex:none;align-self:stretch;border-radius:9px;overflow:hidden;background:var(--line);margin:8px 0}.bar i,.stackbar i{display:block;height:100%;min-height:0}.bar i,.stackbar .app{background:var(--accent)}.stackbar .other{background:var(--muted)}
-.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted)}.sw{display:inline-block;width:9px;height:9px;border-radius:3px;margin-inline-end:5px;background:var(--line)}.sw.app{background:var(--accent)}.sw.other{background:var(--muted)}
+.bar,.stackbar{display:flex;height:9px;min-height:9px;max-height:9px;flex:none;align-self:stretch;border-radius:9px;overflow:hidden;background:var(--line);margin:8px 0}.bar i,.stackbar i{display:block;height:100%;min-height:0}.bar i,.stackbar .cmshare{background:var(--accent)}.stackbar .other{background:var(--muted)}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted)}.sw{display:inline-block;width:9px;height:9px;border-radius:3px;margin-inline-end:5px;background:var(--line)}.sw.cmshare{background:var(--accent)}.sw.other{background:var(--muted)}
 .kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;font-size:12.5px}.kv dt{color:var(--muted)}.kv dd{margin:0;overflow-wrap:anywhere}
 .scrollbox{overflow:auto;border:1px solid var(--line);border-radius:10px}.hosts-scroll{max-height:300px}.inventory-scroll,.activity-scroll{max-height:calc(100vh - 230px);min-height:260px}
 table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:start;padding:8px 10px;border-bottom:1px solid var(--line)}th{position:sticky;top:0;background:var(--panel2);color:var(--muted);white-space:nowrap}tbody tr:hover{background:var(--panel2)}
@@ -202,8 +202,8 @@ const total=disk.total_bytes,app=Math.min(disk.app_bytes||0,total),other=Math.mi
 const ap=total?app*100/total:0,op=total?other*100/total:0;
 return `<div class="label">${esc(t().disk)} · <span class="mono ltr">${esc(disk.mount_point||disk.path||'')}</span>${disk.filesystem?` · <span class="mono ltr">${esc(disk.filesystem)}</span>`:''}</div>
 <div class="value" style="font-size:22px">${bytesHtml(disk.used_bytes)} <span class="hint">/ ${bytesHtml(total)}</span></div>
-<div class="stackbar"><i class="app" style="width:${ap}%"></i><i class="other" style="width:${op}%"></i></div>
-<div class="legend"><span><span class="sw app"></span>${esc(t().appShare)}: ${bytesHtml(app)} (${pctHtml(disk.app_percent_of_disk)})</span><span><span class="sw other"></span>${esc(t().otherUsed)}: ${bytesHtml(other)}</span><span><span class="sw free"></span>${esc(t().diskFree)}: ${bytesHtml(disk.available_bytes)}</span></div>
+<div class="stackbar"><i class="cmshare" style="width:${ap}%"></i><i class="other" style="width:${op}%"></i></div>
+<div class="legend"><span><span class="sw cmshare"></span>${esc(t().appShare)}: ${bytesHtml(app)} (${pctHtml(disk.app_percent_of_disk)})</span><span><span class="sw other"></span>${esc(t().otherUsed)}: ${bytesHtml(other)}</span><span><span class="sw free"></span>${esc(t().diskFree)}: ${bytesHtml(disk.available_bytes)}</span></div>
 <dl class="kv"><dt>${esc(t().microsoftCache)}</dt><dd>${bytesHtml(bd.microsoft_cache_bytes)}</dd><dt>${esc(t().softwareRepo)}</dt><dd>${bytesHtml(bd.software_bytes)}</dd><dt>${esc(t().otherApp)}</dt><dd>${bytesHtml(bd.other_app_bytes)}</dd></dl>`}
 function pill(result){const cls=result.includes('ERROR')||result==='REJECTED'?'bad':result==='PASSTHROUGH'||result==='MISS'?'warn':result==='HIT'||result==='MISS-STORED'?'good':'';return `<span class="pill ${cls}">${esc(result)}</span>`}
 function render(d){lastData=d;const active=(d.active_proxy_requests||0)+(d.active_management_requests||0);
