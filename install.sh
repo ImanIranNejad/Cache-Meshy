@@ -582,7 +582,7 @@ rust_is_new_enough() {
 }
 
 build_from_source() {
-  apt_install ca-certificates curl git build-essential pkg-config
+  apt_install ca-certificates curl tzdata git build-essential pkg-config
   local source="$TMP_DIR/source"
   if [[ -n "$SOURCE_DIR" ]]; then
     [[ -f "$SOURCE_DIR/Cargo.toml" ]] || die "--source-dir does not contain Cargo.toml: $SOURCE_DIR"
@@ -700,7 +700,7 @@ prepare_binary() {
   if [[ -n "$SOURCE_DIR" ]]; then
     build_from_source
   else
-    apt_install ca-certificates curl
+    apt_install ca-certificates curl tzdata
     if ! try_release_binary; then
       build_from_source
     fi

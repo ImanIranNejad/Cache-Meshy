@@ -35,10 +35,17 @@ pub struct LocalClock {
     pub minute: u32,
 }
 
-/// Read the VM's local wall clock. std has no timezone support, so ask
-/// the system `date` (present on Debian/Ubuntu); fall back to UTC.
-pub fn local_clock() -> LocalClock {
-    if let Ok(output) = Command::new("date").arg("+%Y-%m-%d %H %M").output() {
+/// Read the wall clock in the configured IANA timezone, or the VM's
+/// system local time when none is configured. std has no timezone
+/// support, so ask the system `date` (present on Debian/Ubuntu) with
+/// TZ set; fall back to UTC.
+pub fn local_clock(timezone: Option<&str>) -> LocalClock {
+    let mut command = Command::new("date");
+    command.arg("+%Y-%m-%d %H %M");
+    if let Some(timezone) = timezone {
+        command.env("TZ", timezone);
+    }
+    if let Ok(output) = command.output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
             let parts: Vec<&str> = text.split_whitespace().collect();
@@ -354,6 +361,15 @@ mod tests {
             hour,
             minute,
         }
+    }
+
+    #[test]
+    fn configured_timezone_drives_the_clock() {
+        // Asia/Tehran is UTC+03:30 year-round: its minute is always
+        // 30 ahead of UTC's, whatever the host's own timezone is.
+        let utc = local_clock(Some("UTC"));
+        let tehran = local_clock(Some("Asia/Tehran"));
+        assert_eq!((tehran.minute + 60 - utc.minute) % 60, 30);
     }
 
     #[test]

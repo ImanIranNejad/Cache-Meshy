@@ -50,7 +50,12 @@ the public internet.
 - `setup_completed`: `false` opens the first-run web setup wizard. The
   installer writes `false` only for a brand-new config; a missing flag in an
   older config means setup is already done.
-- `[nightly]`: `enabled`, local `time` (`HH:MM`), explicit allowlisted
+- `timezone`: optional IANA name (e.g. `Asia/Tehran`) for the nightly
+  schedule and panel timestamps; settable in the panel settings and
+  setup wizard, applied without a restart. Omit it (the default, and
+  what older configs get) to keep the server's system local time.
+  Invalid names are rejected when saving.
+- `[nightly]`: `enabled`, `time` (`HH:MM` in `timezone`), explicit allowlisted
   Microsoft HTTP `prefetch_urls` (empty by default), `refresh_recent` +
   `refresh_limit`, `verify_all`, `prune_to_quota`,
   `cleanup_tmp_after_hours`, `cleanup_quarantine_after_days`. A run

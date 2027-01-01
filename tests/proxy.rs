@@ -443,7 +443,7 @@ fn settings_wizard_service_and_nightly_controls_work() {
         "{settings}"
     );
 
-    let body = r#"{"setup_completed":true,"quotas":{"total_bytes":322122547200,"microsoft_bytes":214748364800,"software_bytes":64424509440},"nightly":{"enabled":true,"time":"04:15","prefetch_urls":["http://127.0.0.1/prefetch.cab"]}}"#;
+    let body = r#"{"setup_completed":true,"timezone":"Asia/Tehran","quotas":{"total_bytes":322122547200,"microsoft_bytes":214748364800,"software_bytes":64424509440},"nightly":{"enabled":true,"time":"04:15","prefetch_urls":["http://127.0.0.1/prefetch.cab"]}}"#;
     let applied = request(
         address,
         &format!(
@@ -458,6 +458,28 @@ fn settings_wizard_service_and_nightly_controls_work() {
     assert!(loaded.setup_completed);
     assert_eq!(loaded.quotas.total_bytes, 322_122_547_200);
     assert_eq!(loaded.nightly.time, "04:15");
+    assert_eq!(loaded.timezone.as_deref(), Some("Asia/Tehran"));
+    assert!(
+        applied.contains("\"timezone\":\"Asia/Tehran\""),
+        "{applied}"
+    );
+
+    // An invalid timezone is rejected and the saved one survives.
+    let bad_body = r#"{"timezone":"Asia/Tehrann"}"#;
+    let rejected = request(
+        address,
+        &format!(
+            "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Cache-Meshy-Request: 1\r\nContent-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        ),
+    );
+    assert!(rejected.contains("400"), "{rejected}");
+    assert!(rejected.contains("invalid timezone"), "{rejected}");
+    assert_eq!(
+        Config::load(&config_path).unwrap().timezone.as_deref(),
+        Some("Asia/Tehran")
+    );
 
     // Stop persists across a fresh AppState (restart), Start clears it.
     let stopped = request(
@@ -523,6 +545,7 @@ fn settings_wizard_service_and_nightly_controls_work() {
     let panel = request(address, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(panel.contains("updateCheckBtn"), "panel has update section");
     assert!(panel.contains("updateApplyBtn"), "panel has update button");
+    assert!(panel.contains("timezone"), "panel has timezone field");
 
     let inventory = request(
         address,

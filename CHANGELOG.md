@@ -4,6 +4,18 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.7
+
+### Fixed
+- The server timezone can now be set: a new `timezone` config option
+  (IANA name such as `Asia/Tehran`) in the panel settings and setup
+  wizard, with common zones suggested and free text validated on both
+  sides. The nightly schedule, next/last run display and panel
+  timestamps follow it, applied without a restart. Leaving it empty
+  keeps the previous behaviour (the server's system local time), so
+  existing configs are unchanged. The installer now ensures `tzdata`
+  is present.
+
 ## 0.5.6
 
 ### Fixed

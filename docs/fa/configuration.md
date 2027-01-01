@@ -43,7 +43,8 @@ curl http://127.0.0.1:8080/healthz
 - ‏`setup_completed`: مقدار `false` ویزارد اولین اجرا را باز می‌کند.
   ‏installer فقط برای کانفیگ کاملاً تازه `false` می‌نویسد؛ نبودن پرچم در
   ‏کانفیگ قدیمی یعنی راه‌اندازی انجام شده است.
-- ‏`[nightly]`: شامل `enabled`، ساعت محلی `time` با قالب `HH:MM`،
+- ‏`timezone`: نام اختیاری IANA (مثل `Asia/Tehran`) برای زمان‌بندی شبانه و زمان‌های پنل؛ از تنظیمات پنل و ویزارد راه‌اندازی قابل تنظیم است و بدون ری‌استارت اعمال می‌شود. اگر نباشد (پیش‌فرض و رفتار کانفیگ‌های قدیمی) ساعت محلی خود سرور استفاده می‌شود. نام نامعتبر هنگام ذخیره رد می‌شود.
+- ‏`[nightly]`: شامل `enabled`، ساعت `time` با قالب `HH:MM` به وقت `timezone`،
   ‏`prefetch_urls` صریح و مجاز HTTP مایکروسافت (پیش‌فرض خالی)،
   ‏`refresh_recent` و `refresh_limit`، `verify_all`، `prune_to_quota`،
   ‏`cleanup_tmp_after_hours` و `cleanup_quarantine_after_days`. آدرس KB/درایور

@@ -433,7 +433,7 @@ fn nightly_scheduler(state: Arc<AppState>) {
         if now() < state.nightly_retry_after.load(Ordering::Relaxed) {
             continue;
         }
-        let clock = local_clock();
+        let clock = local_clock(config.timezone.as_deref());
         // Catch-up included in is_due (at/after the configured time).
         // The date is recorded only after a successful run, so a
         // failed or interrupted run stays due and retries after the
@@ -1254,6 +1254,7 @@ fn settings_json(state: &AppState) -> serde_json::Value {
             UnknownHostPolicy::Reject => "reject",
         },
         "management_token_set": config.management_token.is_some(),
+        "timezone": config.timezone,
         "upstream_timeout_seconds": config.upstream_timeout_seconds,
         "microsoft_hosts": pending_hosts.clone().unwrap_or_else(|| config.microsoft_hosts.clone()),
         "microsoft_hosts_pending_restart": pending_hosts.is_some(),
@@ -1285,7 +1286,11 @@ fn nightly_json(state: &AppState) -> serde_json::Value {
     let next_run = if config.nightly.enabled {
         parse_time_of_day(&config.nightly.time)
             .map(|configured| {
-                next_run_label(&local_clock(), configured, &status.last_scheduled_date)
+                next_run_label(
+                    &local_clock(config.timezone.as_deref()),
+                    configured,
+                    &status.last_scheduled_date,
+                )
             })
             .unwrap_or_default()
     } else {
@@ -1295,6 +1300,7 @@ fn nightly_json(state: &AppState) -> serde_json::Value {
         "ok": true,
         "enabled": config.nightly.enabled,
         "time": config.nightly.time,
+        "timezone": config.timezone,
         "next_run": next_run,
         "running": state.nightly_running.load(Ordering::Relaxed),
         "last_started_at": status.last_started_at,
@@ -1476,6 +1482,19 @@ fn handle_settings_update(
                     )
                 }
             }
+        }
+    }
+    if let Some(value) = body.get("timezone") {
+        match value {
+            // null or "" = back to the server's system local time.
+            serde_json::Value::Null => config.timezone = None,
+            serde_json::Value::String(v) if v.trim().is_empty() => config.timezone = None,
+            serde_json::Value::String(v) => config.timezone = Some(v.trim().to_owned()),
+            _ => return send_json_error(
+                stream,
+                400,
+                "timezone must be an IANA name like Asia/Tehran, or empty for system local time",
+            ),
         }
     }
     // Fields the panel does not edit today: if a client sends different
@@ -2125,6 +2144,7 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
             "setup_completed".to_owned(),
             serde_json::json!(config.setup_completed),
         );
+        object.insert("timezone".to_owned(), serde_json::json!(config.timezone));
         object.insert("nightly".to_owned(), nightly_json(state));
         object.insert(
             "integrity".to_owned(),

@@ -129,6 +129,12 @@ pub struct Config {
     pub management_token: Option<String>,
     pub microsoft_hosts: Vec<String>,
     pub unknown_host_policy: UnknownHostPolicy,
+    /// IANA timezone name (e.g. "Asia/Tehran") for the nightly
+    /// schedule and panel timestamps. None (the default, and what
+    /// older configs get) keeps the previous behaviour: the VM's
+    /// system local time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     pub upstream_timeout_seconds: u64,
     /// Normally 80. A different value is useful only for local tests.
     pub upstream_port: u16,
@@ -164,6 +170,7 @@ impl Default for Config {
                 "dl.delivery.mp.microsoft.com".to_owned(),
             ],
             unknown_host_policy: UnknownHostPolicy::Passthrough,
+            timezone: None,
             upstream_timeout_seconds: 30,
             upstream_port: 80,
             upstream_connect_host: None,
@@ -208,6 +215,9 @@ impl Config {
             || self.background_downloads.max_concurrent > 8
         {
             return Err("background_downloads.max_concurrent must be between 1 and 8".to_owned());
+        }
+        if let Some(timezone) = &self.timezone {
+            validate_timezone(timezone)?;
         }
         parse_time_of_day(&self.nightly.time)?;
         if self.nightly.refresh_limit > 200 {
@@ -289,6 +299,45 @@ impl Config {
     }
 }
 
+/// Validate an IANA timezone name against the system tzdata, so a
+/// typo is rejected at save time instead of silently scheduling the
+/// nightly run in the wrong zone. Empty means "system local" and is
+/// handled by the caller storing None, never by storing "".
+pub fn validate_timezone(name: &str) -> Result<(), String> {
+    let invalid = || {
+        format!(
+            "invalid timezone '{name}': use an IANA name like Asia/Tehran, \
+             or leave it empty for the server's system local time"
+        )
+    };
+    if name.is_empty()
+        || name.trim() != name
+        || name.starts_with('/')
+        || name.contains("\\")
+        || name.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || !part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        })
+    {
+        return Err(invalid());
+    }
+    if name == "UTC" {
+        return Ok(());
+    }
+    let zoneinfo = std::env::var_os("TZDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"));
+    if zoneinfo.join(name).is_file() {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
 pub fn parse_time_of_day(value: &str) -> Result<(u32, u32), String> {
     let (hour, minute) = value
         .split_once(':')
@@ -358,6 +407,7 @@ mod tests {
         };
         config.quotas.total_bytes = 300 * 1024 * 1024 * 1024;
         config.nightly.time = "04:30".to_owned();
+        config.timezone = Some("Asia/Tehran".to_owned());
         config.nightly.prefetch_urls =
             vec!["http://dl.delivery.mp.microsoft.com/example.cab".to_owned()];
         config.save_atomic(&path).unwrap();
@@ -371,6 +421,7 @@ mod tests {
         assert!(!loaded.setup_completed);
         assert_eq!(loaded.quotas.total_bytes, config.quotas.total_bytes);
         assert_eq!(loaded.nightly.time, "04:30");
+        assert_eq!(loaded.timezone.as_deref(), Some("Asia/Tehran"));
         assert_eq!(loaded.nightly.prefetch_urls.len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
@@ -389,6 +440,32 @@ mod tests {
         config.nightly.prefetch_urls =
             vec!["http://dl.delivery.mp.microsoft.com:8080/x.cab".to_owned()];
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn timezone_defaults_to_system_local_and_validates() {
+        // Older configs have no timezone field: system local, as before.
+        let config: Config = toml::from_str("proxy_listen = \"0.0.0.0:80\"").unwrap();
+        assert_eq!(config.timezone, None);
+        let mut config = Config {
+            timezone: Some("Asia/Tehran".to_owned()),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        config.timezone = Some("UTC".to_owned());
+        config.validate().unwrap();
+        for bad in [
+            "",
+            "Tehran",
+            "Asia/Tehrann",
+            "../etc/passwd",
+            "/Asia/Tehran",
+            "Asia//Tehran",
+            "Asia/Tehran ",
+        ] {
+            config.timezone = Some(bad.to_owned());
+            assert!(config.validate().is_err(), "{bad:?} must be rejected");
+        }
     }
 
     #[test]

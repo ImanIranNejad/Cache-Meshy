@@ -60,8 +60,12 @@ max_concurrent = 2
 # 0 means no application-level limit. Router QoS remains authoritative.
 max_bytes_per_second = 0
 
+# IANA timezone for the nightly schedule and panel timestamps.
+# Omit (or leave unset in the panel) for the server's system local time.
+# timezone = "Asia/Tehran"
+
 [nightly]
-# Nightly maintenance at local time: prefetch the explicit URLs below,
+# Nightly maintenance at the configured timezone's local time: prefetch the explicit URLs below,
 # revalidate recent objects, verify SHA-256, prune LRU to quota and
 # clean stale tmp/quarantine files. It cannot discover a PC's future
 # KB/driver payload URLs; the first PC fills those, others then hit.
