@@ -103,23 +103,114 @@ impl ObjectMeta {
     }
 }
 
-/// Validators identify one generation of an object. For partial reuse
-/// both ETag and Last-Modified must agree: a validator present on one
-/// side and missing on the other, or changed, means the bytes may
-/// belong to a different generation and must not be mixed. At least
-/// one validator must be present at all.
-pub fn validators_match(
+/// How one validator pair compares across two responses for the
+/// same object. A validator missing on either side is no evidence
+/// of a new generation: CDN shards routinely drop or reformat
+/// ETag/Last-Modified between requests for the identical file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidatorVerdict {
+    Match,
+    Conflict,
+    Missing,
+}
+
+fn normalize_etag(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    // Weak validators and quoting differ between shards for the
+    // same bytes: W/"abc", "abc" and abc are one validator.
+    let value = value
+        .strip_prefix("W/")
+        .or_else(|| value.strip_prefix("w/"))
+        .unwrap_or(value)
+        .trim()
+        .trim_matches('"')
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn etag_verdict(old: Option<&str>, new: Option<&str>) -> ValidatorVerdict {
+    match (normalize_etag(old), normalize_etag(new)) {
+        (Some(a), Some(b)) if a == b => ValidatorVerdict::Match,
+        (Some(_), Some(_)) => ValidatorVerdict::Conflict,
+        _ => ValidatorVerdict::Missing,
+    }
+}
+
+fn modified_verdict(old: Option<&str>, new: Option<&str>) -> ValidatorVerdict {
+    fn norm(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    match (norm(old), norm(new)) {
+        (Some(a), Some(b)) => {
+            // Same instant in a different date format is a match.
+            let same = a == b
+                || matches!(
+                    (
+                        crate::maintenance::parse_http_date(a),
+                        crate::maintenance::parse_http_date(b)
+                    ),
+                    (Some(x), Some(y)) if x == y
+                );
+            if same {
+                ValidatorVerdict::Match
+            } else {
+                ValidatorVerdict::Conflict
+            }
+        }
+        _ => ValidatorVerdict::Missing,
+    }
+}
+
+/// Whether bytes from a new response may be mixed with / trusted
+/// against a stored generation of the same total length:
+///
+/// - a missing validator alone never invalidates coverage;
+/// - one conflicting validator with the other matching is a shard
+///   format difference: compatible, and the stored validator is
+///   updated to the new form;
+/// - both validators conflicting is a real new generation;
+/// - an immutable payload URL (hash/UUID/versioned path) plus the
+///   same total length is identity enough on its own.
+pub fn generation_compatible(
+    old_etag: Option<&str>,
+    old_modified: Option<&str>,
+    new_etag: Option<&str>,
+    new_modified: Option<&str>,
+    immutable: bool,
+) -> bool {
+    use ValidatorVerdict::*;
+    let etag = etag_verdict(old_etag, new_etag);
+    let modified = modified_verdict(old_modified, new_modified);
+    match (etag, modified) {
+        (Conflict, Conflict) => immutable,
+        (Conflict, Missing) | (Missing, Conflict) => immutable,
+        _ => true,
+    }
+}
+
+/// True only when both validators are present on both sides and
+/// both disagree: the one unambiguous new-generation signal.
+pub fn both_validators_conflict(
     old_etag: Option<&str>,
     old_modified: Option<&str>,
     new_etag: Option<&str>,
     new_modified: Option<&str>,
 ) -> bool {
-    fn norm(v: Option<&str>) -> Option<&str> {
-        v.map(str::trim).filter(|v| !v.is_empty())
+    etag_verdict(old_etag, new_etag) == ValidatorVerdict::Conflict
+        && modified_verdict(old_modified, new_modified) == ValidatorVerdict::Conflict
+}
+
+/// Fold a new response's validators into stored metadata: a present
+/// new value wins (filling a gap or replacing a format variant the
+/// compatibility check already accepted), a missing one keeps the
+/// stored value instead of erasing identity.
+pub fn merge_validators(meta: &mut ObjectMeta, etag: Option<String>, modified: Option<String>) {
+    if etag.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        meta.etag = etag;
     }
-    let (oe, ne) = (norm(old_etag), norm(new_etag));
-    let (om, nm) = (norm(old_modified), norm(new_modified));
-    oe == ne && om == nm && (oe.is_some() || om.is_some())
+    if modified.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        meta.last_modified = modified;
+    }
 }
 
 /// Identity of a stored generation for recheck-before-write purposes:
@@ -742,33 +833,76 @@ impl Store {
         let _write = self.write_guard(&key);
         let _guard = self.lock();
         let existing = self.read_meta_locked(&key)?;
+        let immutable = crate::cache_key::is_immutable_payload(&template.path_and_query);
         let generation_matches = |old: &ObjectMeta| {
             old.length == total
-                && validators_match(
+                && generation_compatible(
                     old.etag.as_deref(),
                     old.last_modified.as_deref(),
                     template.etag.as_deref(),
                     template.last_modified.as_deref(),
+                    immutable,
                 )
         };
         let mut meta = match existing {
-            Some(old) if old.complete && generation_matches(&old) => {
+            Some(mut old) if old.complete && generation_matches(&old) => {
+                // The upstream chunk confirms this generation. Extend
+                // the freshness window instead of discarding the
+                // chunk and leaving the object stale forever (the
+                // redownload loop: stale -> fetch chunk -> discard ->
+                // still stale -> fetch again).
                 let _ = fs::remove_file(temp);
+                merge_validators(
+                    &mut old,
+                    template.etag.clone(),
+                    template.last_modified.clone(),
+                );
+                old.fresh_until = match (old.fresh_until, template.fresh_until) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => b.or(a),
+                };
+                old.revalidated_at = Some(now());
+                old.host = template.host.clone();
+                old.path_and_query = template.path_and_query.clone();
+                if template.content_type.is_some() {
+                    old.content_type = template.content_type.clone();
+                }
+                self.write_meta(&old)?;
                 return Ok(true);
+            }
+            Some(old) if old.complete => {
+                // One incompatible chunk (length change or both
+                // validators conflicting on a mutable URL) never
+                // deletes a complete object: the chunk may be a
+                // shard anomaly, and the complete bytes stay until a
+                // full response or nightly revalidation replaces
+                // them. The chunk itself is not stored.
+                let _ = fs::remove_file(temp);
+                let _ = old;
+                return Ok(false);
             }
             Some(mut old) if !old.complete && generation_matches(&old) => {
                 // Same generation: keep coverage and pin, refresh the
-                // freshness window from this response.
-                old.fresh_until = template.fresh_until;
+                // freshness window and validators from this response.
+                merge_validators(
+                    &mut old,
+                    template.etag.clone(),
+                    template.last_modified.clone(),
+                );
+                old.fresh_until = template.fresh_until.or(old.fresh_until);
+                old.revalidated_at = Some(now());
                 old.host = template.host.clone();
                 old.path_and_query = template.path_and_query.clone();
-                old.content_type = template.content_type.clone();
+                if template.content_type.is_some() {
+                    old.content_type = template.content_type.clone();
+                }
                 old
             }
-            // Length changed, or a validator changed/went missing:
-            // old coverage describes a different generation. Mixing
-            // intervals across generations would assemble a file that
-            // never existed upstream, so invalidate and start fresh.
+            // Partial coverage of a genuinely different generation
+            // (length changed, or both validators conflict on a
+            // mutable URL): mixing intervals would assemble a file
+            // that never existed upstream, so start the partial
+            // fresh. Complete objects never reach this arm.
             Some(old) => {
                 let _ = self.delete_locked(&key);
                 template.length = total;
@@ -944,6 +1078,72 @@ impl Store {
         Ok(true)
     }
 
+    /// Merge a legacy/shard object (`src`) into the canonical object
+    /// (`dst`) and remove `src`. Safe cases only: same total length
+    /// and generation-compatible validators (or immutable identity).
+    /// Partial+partial unions coverage through `commit_chunk`, so
+    /// every interval is hash-verified before it is trusted; a
+    /// complete side wins over a partial. Incompatible objects are
+    /// left untouched and `false` is returned.
+    pub fn merge_into(&self, dst: &CacheKey, src: &CacheKey) -> io::Result<bool> {
+        if dst == src {
+            return Ok(true);
+        }
+        let (Some(dst_meta), Some(src_meta)) = (self.peek_meta(dst)?, self.peek_meta(src)?) else {
+            return Ok(false);
+        };
+        let immutable = crate::cache_key::is_immutable_payload(&dst_meta.path_and_query)
+            || crate::cache_key::is_immutable_payload(&src_meta.path_and_query);
+        let compatible = dst_meta.length == src_meta.length
+            && generation_compatible(
+                dst_meta.etag.as_deref(),
+                dst_meta.last_modified.as_deref(),
+                src_meta.etag.as_deref(),
+                src_meta.last_modified.as_deref(),
+                immutable,
+            );
+        if !compatible {
+            return Ok(false);
+        }
+        if dst_meta.complete {
+            // Canonical already has every byte; the shard copy is a
+            // duplicate. Preserve a pin from either side.
+            if src_meta.pinned && !dst_meta.pinned {
+                let _ = self.set_pinned(dst, true)?;
+            }
+            return self.delete(src);
+        }
+        if src_meta.complete {
+            // Complete shard copy replaces partial canonical coverage.
+            if !self.delete(dst)? {
+                return Ok(false);
+            }
+            return self.rekey(src, dst, &dst_meta.host, &dst_meta.path_and_query);
+        }
+        // Both partial: replay each verified src interval into dst.
+        for interval in &src_meta.intervals {
+            let bytes = self.read_range(&self.data_path(src), interval.start, interval.len())?;
+            if !hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(&interval.sha256) {
+                // Corrupt src interval: never merged. Keep src for
+                // the verify path to drop it properly.
+                return Ok(false);
+            }
+            let temp = self.temp_path(dst)?;
+            fs::write(&temp, &bytes)?;
+            let mut template = src_meta.clone();
+            template.key = dst.as_str().to_owned();
+            template.host = dst_meta.host.clone();
+            template.path_and_query = dst_meta.path_and_query.clone();
+            if !self.commit_chunk(&temp, template, src_meta.length, interval.start)? {
+                return Ok(false);
+            }
+        }
+        if src_meta.pinned {
+            let _ = self.set_pinned(dst, true)?;
+        }
+        self.delete(src)
+    }
+
     pub fn verify_all(&self) -> io::Result<VerifyAllOutcome> {
         let mut outcome = VerifyAllOutcome::default();
         for meta in self.list()? {
@@ -1004,8 +1204,10 @@ impl Store {
     }
 
     /// Record a successful revalidation: update validators and the
-    /// freshness window, only for the generation that was checked and
-    /// never for a pinned object. Returns false when skipped.
+    /// freshness window, only for the generation that was checked.
+    /// Pinned objects are revalidated too (pinning bars deletion,
+    /// not freshness); otherwise a stale pinned object would refetch
+    /// forever. Returns false when skipped.
     pub fn mark_revalidated(
         &self,
         key: &CacheKey,
@@ -1018,15 +1220,10 @@ impl Store {
         let Some(mut meta) = self.read_meta_locked(key)? else {
             return Ok(false);
         };
-        if meta.pinned || !same_generation(&meta, expected) {
+        if !same_generation(&meta, expected) {
             return Ok(false);
         }
-        if etag.is_some() {
-            meta.etag = etag;
-        }
-        if last_modified.is_some() {
-            meta.last_modified = last_modified;
-        }
+        merge_validators(&mut meta, etag, last_modified);
         meta.fresh_until = fresh_until;
         meta.revalidated_at = Some(now());
         self.write_meta(&meta)?;
@@ -1821,34 +2018,197 @@ mod tests {
     }
 
     #[test]
-    fn validator_change_or_loss_invalidates_partial_reuse() {
-        let root = temp_dir("validators");
+    fn generation_compatibility_rules() {
+        let lm1 = Some("Wed, 01 Jan 2027 00:00:00 GMT");
+        let lm2 = Some("Thu, 02 Jan 2027 00:00:00 GMT");
+        // Missing validators alone never invalidate.
+        assert!(generation_compatible(Some("\"a\""), lm1, None, None, false));
+        assert!(generation_compatible(None, None, None, None, false));
+        // ETag quoting/weak-prefix differences are the same validator.
+        assert!(generation_compatible(
+            Some("W/\"a\""),
+            None,
+            Some("a"),
+            None,
+            false
+        ));
+        // One conflict + other match: shard format difference.
+        assert!(generation_compatible(
+            Some("\"a\""),
+            lm1,
+            Some("\"b\""),
+            lm1,
+            false
+        ));
+        assert!(generation_compatible(
+            Some("\"a\""),
+            lm1,
+            Some("\"a\""),
+            lm2,
+            false
+        ));
+        // One conflict + other missing: only immutable identity saves it.
+        assert!(!generation_compatible(
+            Some("\"a\""),
+            None,
+            Some("\"b\""),
+            None,
+            false
+        ));
+        assert!(generation_compatible(
+            Some("\"a\""),
+            None,
+            Some("\"b\""),
+            None,
+            true
+        ));
+        // Both conflict: new generation, unless the URL is immutable.
+        assert!(!generation_compatible(
+            Some("\"a\""),
+            lm1,
+            Some("\"b\""),
+            lm2,
+            false
+        ));
+        assert!(generation_compatible(
+            Some("\"a\""),
+            lm1,
+            Some("\"b\""),
+            lm2,
+            true
+        ));
+        assert!(both_validators_conflict(
+            Some("\"a\""),
+            lm1,
+            Some("\"b\""),
+            lm2
+        ));
+        assert!(!both_validators_conflict(Some("\"a\""), lm1, None, lm2));
+    }
+
+    #[test]
+    fn missing_or_one_conflicting_validator_keeps_partial_coverage() {
+        let root = temp_dir("validators-keep");
         let store = Store::new(root.clone());
-        let key = CacheKey::new("microsoft", "dl.delivery.mp.microsoft.com", "/v", None);
+        let key = CacheKey::new("microsoft", "download.windowsupdate.com", "/v.cab", None);
+        let mut first = chunk_template(&key);
+        first.path_and_query = "/v.cab".to_owned();
         let temp = store.temp_path(&key).unwrap();
         fs::write(&temp, b"0123456789").unwrap();
-        assert!(store
-            .commit_chunk(&temp, chunk_template(&key), 20, 0)
-            .unwrap());
-        // Last-Modified changed: old coverage is a different generation.
+        assert!(store.commit_chunk(&temp, first, 20, 0).unwrap());
+        // Second shard drops ETag: the partial must complete, not
+        // restart from zero.
+        let mut second = chunk_template(&key);
+        second.path_and_query = "/v.cab".to_owned();
+        second.etag = None;
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"abcdefghij").unwrap();
+        assert!(store.commit_chunk(&temp, second, 20, 10).unwrap());
+        let meta = store.peek_meta(&key).unwrap().unwrap();
+        assert!(meta.complete);
+        assert_eq!(meta.stored_bytes(), 20);
+        // Stored ETag survived the missing-validator response.
+        assert_eq!(meta.etag.as_deref(), Some("\"gen1\""));
+        assert_eq!(
+            meta.last_modified.as_deref(),
+            Some("Wed, 01 Jan 2027 00:00:00 GMT")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_validator_partial_completes() {
+        let root = temp_dir("validators-none");
+        let store = Store::new(root.clone());
+        let key = CacheKey::new("microsoft", "download.windowsupdate.com", "/n.cab", None);
+        for (start, bytes) in [(0_u64, &b"0123456789"[..]), (10, &b"abcdefghij"[..])] {
+            let mut template = chunk_template(&key);
+            template.path_and_query = "/n.cab".to_owned();
+            template.etag = None;
+            template.last_modified = None;
+            let temp = store.temp_path(&key).unwrap();
+            fs::write(&temp, bytes).unwrap();
+            assert!(store.commit_chunk(&temp, template, 20, start).unwrap());
+        }
+        assert!(store.peek_meta(&key).unwrap().unwrap().complete);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn both_validators_conflicting_restarts_partial_but_never_deletes_complete() {
+        let root = temp_dir("validators-both");
+        let store = Store::new(root.clone());
+        let key = CacheKey::new("microsoft", "download.windowsupdate.com", "/b.cab", None);
+        let mut first = chunk_template(&key);
+        first.path_and_query = "/b.cab".to_owned();
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"0123456789").unwrap();
+        assert!(store.commit_chunk(&temp, first, 20, 0).unwrap());
+        // Both validators conflict on a mutable URL: partial restarts.
         let mut changed = chunk_template(&key);
+        changed.path_and_query = "/b.cab".to_owned();
+        changed.etag = Some("\"gen2\"".to_owned());
         changed.last_modified = Some("Thu, 02 Jan 2027 00:00:00 GMT".to_owned());
         let temp = store.temp_path(&key).unwrap();
         fs::write(&temp, b"abcdefghij").unwrap();
-        assert!(store.commit_chunk(&temp, changed, 20, 10).unwrap());
+        assert!(store.commit_chunk(&temp, changed.clone(), 20, 10).unwrap());
         let meta = store.peek_meta(&key).unwrap().unwrap();
+        assert!(!meta.complete);
         assert_eq!(meta.stored_bytes(), 10);
         assert_eq!(meta.intervals[0].start, 10);
-        // ETag went missing: also invalidates.
-        let mut missing = chunk_template(&key);
-        missing.etag = None;
-        missing.last_modified = Some("Thu, 02 Jan 2027 00:00:00 GMT".to_owned());
+        // Complete it, then an incompatible chunk must not delete it.
         let temp = store.temp_path(&key).unwrap();
         fs::write(&temp, b"0123456789").unwrap();
-        assert!(store.commit_chunk(&temp, missing, 20, 0).unwrap());
+        assert!(store.commit_chunk(&temp, changed, 20, 0).unwrap());
+        assert!(store.peek_meta(&key).unwrap().unwrap().complete);
+        let mut alien = chunk_template(&key);
+        alien.path_and_query = "/b.cab".to_owned();
+        alien.etag = Some("\"gen3\"".to_owned());
+        alien.last_modified = Some("Fri, 03 Jan 2027 00:00:00 GMT".to_owned());
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"ZZZZZZZZZZ").unwrap();
+        assert!(!store.commit_chunk(&temp, alien, 20, 0).unwrap());
         let meta = store.peek_meta(&key).unwrap().unwrap();
-        assert_eq!(meta.stored_bytes(), 10);
-        assert_eq!(meta.intervals[0].start, 0);
+        assert!(meta.complete);
+        assert_eq!(meta.etag.as_deref(), Some("\"gen2\""));
+        // Length-changing chunk also leaves the complete object alone.
+        let mut longer = chunk_template(&key);
+        longer.path_and_query = "/b.cab".to_owned();
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"0123456789").unwrap();
+        assert!(!store.commit_chunk(&temp, longer, 30, 0).unwrap());
+        assert!(store.peek_meta(&key).unwrap().unwrap().complete);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compatible_chunk_extends_stale_complete_freshness() {
+        let root = temp_dir("stale-complete");
+        let store = Store::new(root.clone());
+        let key = CacheKey::new("microsoft", "download.windowsupdate.com", "/s.cab", None);
+        let mut template = chunk_template(&key);
+        template.path_and_query = "/s.cab".to_owned();
+        template.length = 20;
+        template.complete = true;
+        template.fresh_until = Some(1_000);
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"0123456789abcdefghij").unwrap();
+        store.commit_temp(&temp, template).unwrap();
+        assert!(!store.peek_meta(&key).unwrap().unwrap().is_fresh(2_000));
+        // Upstream chunk from another shard, ETag dropped: confirms
+        // the generation and extends freshness so HITs resume.
+        let mut chunk = chunk_template(&key);
+        chunk.path_and_query = "/s.cab".to_owned();
+        chunk.etag = None;
+        chunk.fresh_until = Some(9_999);
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"0123456789").unwrap();
+        assert!(store.commit_chunk(&temp, chunk, 20, 0).unwrap());
+        let meta = store.peek_meta(&key).unwrap().unwrap();
+        assert!(meta.complete);
+        assert_eq!(meta.fresh_until, Some(9_999));
+        assert!(meta.revalidated_at.is_some());
+        assert!(meta.is_fresh(2_000));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1890,12 +2250,17 @@ mod tests {
         template.pinned = true;
         store.commit_temp(&temp, template).unwrap();
         let meta = store.peek_meta(&key).unwrap().unwrap();
-        // Pinned: prune/clear path and nightly refresh must not touch it.
+        // Pinned: prune/clear/nightly deletion must not touch it,
+        // but revalidation may still extend its freshness.
         assert_eq!(store.delete_if_unpinned(&key).unwrap(), None);
         assert!(!store.delete_if_generation(&key, &meta).unwrap());
-        assert!(!store
+        assert!(store
             .mark_revalidated(&key, &meta, Some("\"new\"".to_owned()), None, Some(123))
             .unwrap());
+        assert_eq!(
+            store.peek_meta(&key).unwrap().unwrap().fresh_until,
+            Some(123)
+        );
         assert_eq!(store.prune_to_quota(0).unwrap(), 0);
         assert_eq!(store.clear(true).unwrap().objects, 0);
         // Unpinned but generation changed since the check: no delete.
@@ -1903,6 +2268,7 @@ mod tests {
         let mut stale = meta.clone();
         stale.etag = Some("\"other\"".to_owned());
         assert!(!store.delete_if_generation(&key, &stale).unwrap());
+        let meta = store.peek_meta(&key).unwrap().unwrap();
         assert!(store
             .mark_revalidated(&key, &meta, Some("\"gen1\"".to_owned()), None, Some(999))
             .unwrap());

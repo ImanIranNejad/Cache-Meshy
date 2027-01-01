@@ -33,12 +33,23 @@ ranges download in parallel.
 Freshness headers are honored: responses with `Cache-Control:
 no-store`, `private` or `no-cache`, a `Set-Cookie`, or a `Vary` the
 cache key does not capture are never stored, and neither are responses
-to credentialed requests. `max-age`/`Expires` bound how long a HIT is
-served without revalidation; mutable metadata (XML/JSON/text) is
-capped at five minutes, and other payloads default to a week, with
-nightly revalidation normally extending them first. Partial coverage
-is only reused when both ETag and Last-Modified still identify the
-same generation; a changed or missing validator invalidates it.
+to credentialed requests. `max-age`/`Expires` (minus `Age`/`Date`)
+bound how long a HIT is served without revalidation; mutable
+metadata (XML/JSON/text) is capped at five minutes, other payloads
+default to a week, and immutable payloads (hash/UUID/versioned
+Defender paths) get at least thirty days. A stale object is
+revalidated with a conditional HEAD and serves HITs again when the
+generation is unchanged. Windows Update download shards
+(`au.download.*`, `2.au.download.*`, ...) and Delivery Optimization
+host variants share one cache key per path, and objects stored under
+older shard keys are rekeyed/merged automatically. Partial coverage
+is reused unless the length changed or both ETag and Last-Modified
+conflict on a mutable URL: a missing validator, or one conflicting
+validator with the other matching, is a shard format difference, not
+a new generation. A complete object is never deleted by one
+incompatible chunk. Misses record a reason (`no-object`, `stale`,
+`partial-coverage`, `corrupt`, ...) and coverage in the observation
+log, activity events, and the metrics `miss_reasons` counters.
 
 ## Integrity
 

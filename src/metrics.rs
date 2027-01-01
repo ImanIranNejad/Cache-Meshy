@@ -76,6 +76,10 @@ pub struct ActivityEvent {
     pub result: String,
     pub status: u16,
     pub bytes_sent: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_percent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -120,6 +124,10 @@ pub struct Counters {
     pub integrity_corrupt_removed: u64,
     pub last_activity_at: u64,
     pub hosts: BTreeMap<String, HostMetrics>,
+    /// Candidate misses by reason (no-object, stale, ...), so a
+    /// redownload loop is visible instead of a bare MISS count.
+    #[serde(default)]
+    pub miss_reasons: BTreeMap<String, u64>,
     pub recent_events: Vec<ActivityEvent>,
 }
 
@@ -252,6 +260,9 @@ impl Metrics {
         let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
         counters.total_requests += 1;
         counters.last_activity_at = event.timestamp;
+        if let Some(reason) = &event.miss_reason {
+            *counters.miss_reasons.entry(reason.clone()).or_default() += 1;
+        }
         if candidate {
             counters.cache_candidates += 1;
         }
@@ -500,6 +511,8 @@ mod tests {
             result: result.to_owned(),
             status: 200,
             bytes_sent: bytes,
+            miss_reason: None,
+            coverage_percent: None,
         }
     }
 

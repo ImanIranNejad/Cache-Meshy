@@ -46,10 +46,11 @@ pub struct AppState {
     pub store: Store,
     pub observations: ObservationLog,
     fills: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    /// canonical key -> pre-0.4.1 legacy key, built once from metadata
-    /// so complete objects stored under a host variant / signed query
-    /// are found (and rekeyed) instead of wasted.
-    legacy_index: Mutex<Option<HashMap<String, String>>>,
+    /// canonical key -> legacy/shard keys, built once from metadata
+    /// so objects (complete or partial) stored under a host variant,
+    /// download shard, or signed query are found, rekeyed, and
+    /// merged instead of wasted/redownloaded.
+    legacy_index: Mutex<Option<HashMap<String, Vec<String>>>>,
     pub metrics: Metrics,
     cache_paused: AtomicBool,
     nightly: Mutex<NightlyStatus>,
@@ -1782,7 +1783,9 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<Pref
     }
     let key = CacheKey::new("microsoft", &host, &path, None);
     let legacy = CacheKey::legacy_new("microsoft", &host, &path, None);
-    let already_complete = [&key, &legacy].iter().any(|k| {
+    let mut prefetch_candidates = vec![key.clone(), legacy];
+    prefetch_candidates.extend(legacy_index_lookup(state, &key));
+    let already_complete = prefetch_candidates.iter().any(|k| {
         state
             .store
             .peek_meta(k)
@@ -2145,6 +2148,10 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
             serde_json::json!(config.setup_completed),
         );
         object.insert("timezone".to_owned(), serde_json::json!(config.timezone));
+        object.insert(
+            "miss_reasons".to_owned(),
+            serde_json::json!(snapshot.counters.miss_reasons),
+        );
         object.insert("nightly".to_owned(), nightly_json(state));
         object.insert(
             "integrity".to_owned(),
@@ -2483,6 +2490,8 @@ fn record_software(
             result: result.to_owned(),
             status,
             bytes_sent: sent,
+            miss_reason: None,
+            coverage_percent: None,
         },
         false,
     );
@@ -2503,7 +2512,9 @@ fn handle_proxy(
         Ok(value) => value,
         Err(error) => {
             let sent = send_text(stream, 400, "Bad Request", &format!("{error}\n"), &[])?;
-            log(state, &client, request, "", "/", false, "ERROR", 400, sent);
+            log(
+                state, &client, request, "", "/", false, "ERROR", 400, sent, None,
+            );
             return Ok(());
         }
     };
@@ -2525,6 +2536,7 @@ fn handle_proxy(
             "REJECTED",
             405,
             sent,
+            None,
         );
         return Ok(());
     }
@@ -2546,14 +2558,14 @@ fn handle_proxy(
             &[],
         )?;
         log(
-            state, &client, request, &host, &path, candidate, "REJECTED", 508, sent,
+            state, &client, request, &host, &path, candidate, "REJECTED", 508, sent, None,
         );
         return Ok(());
     }
     if !candidate && config.unknown_host_policy == UnknownHostPolicy::Reject {
         let sent = send_text(stream, 403, "Forbidden", "host is not allowlisted\n", &[])?;
         log(
-            state, &client, request, &host, &path, false, "REJECTED", 403, sent,
+            state, &client, request, &host, &path, false, "REJECTED", 403, sent, None,
         );
         return Ok(());
     }
@@ -2563,33 +2575,52 @@ fn handle_proxy(
     // Paused caching is a full bypass for allowlisted hosts too: no HIT
     // is served and nothing new is stored; traffic passes upstream.
     let caching_active = candidate && !state.cache_paused();
+    let mut miss_info: Option<MissInfo> = if candidate && state.cache_paused() {
+        Some(MissInfo {
+            reason: "paused",
+            coverage_percent: None,
+        })
+    } else {
+        None
+    };
     // A multi-range request is answered 200 with the full body (Range
     // ignored), so it behaves exactly like a plain GET here.
     let range_header = request
         .header("range")
         .filter(|range| !is_multi_range(range));
     if caching_active && request.method == "GET" {
-        if let Some((status, sent, partial)) =
-            try_serve_cached(stream, state, request, &key, &legacy_key)?
-        {
-            log(
-                state,
-                &client,
-                request,
-                &host,
-                &path,
-                true,
-                if partial {
-                    "ERROR-PARTIAL"
-                } else if status == 416 {
-                    "RANGE-ERROR"
-                } else {
-                    "HIT"
-                },
-                status,
-                sent,
-            );
-            return Ok(());
+        match try_serve_cached(
+            stream,
+            state,
+            &config,
+            request,
+            &host,
+            &path,
+            &key,
+            &legacy_key,
+        )? {
+            ServeOutcome::Served(status, sent, partial) => {
+                log(
+                    state,
+                    &client,
+                    request,
+                    &host,
+                    &path,
+                    true,
+                    if partial {
+                        "ERROR-PARTIAL"
+                    } else if status == 416 {
+                        "RANGE-ERROR"
+                    } else {
+                        "HIT"
+                    },
+                    status,
+                    sent,
+                    None,
+                );
+                return Ok(());
+            }
+            ServeOutcome::Miss(info) => miss_info = Some(info),
         }
     }
 
@@ -2603,27 +2634,38 @@ fn handle_proxy(
         None
     };
     if caching_active && request.method == "GET" {
-        if let Some((status, sent, partial)) =
-            try_serve_cached(stream, state, request, &key, &legacy_key)?
-        {
-            log(
-                state,
-                &client,
-                request,
-                &host,
-                &path,
-                true,
-                if partial {
-                    "ERROR-PARTIAL"
-                } else if status == 416 {
-                    "RANGE-ERROR"
-                } else {
-                    "HIT"
-                },
-                status,
-                sent,
-            );
-            return Ok(());
+        match try_serve_cached(
+            stream,
+            state,
+            &config,
+            request,
+            &host,
+            &path,
+            &key,
+            &legacy_key,
+        )? {
+            ServeOutcome::Served(status, sent, partial) => {
+                log(
+                    state,
+                    &client,
+                    request,
+                    &host,
+                    &path,
+                    true,
+                    if partial {
+                        "ERROR-PARTIAL"
+                    } else if status == 416 {
+                        "RANGE-ERROR"
+                    } else {
+                        "HIT"
+                    },
+                    status,
+                    sent,
+                    None,
+                );
+                return Ok(());
+            }
+            ServeOutcome::Miss(info) => miss_info = Some(info),
         }
     }
 
@@ -2662,6 +2704,7 @@ fn handle_proxy(
                 },
                 status,
                 sent,
+                miss_info.as_ref(),
             );
             Ok(())
         }
@@ -2684,6 +2727,7 @@ fn handle_proxy(
                     "ERROR-PARTIAL",
                     status,
                     sent,
+                    miss_info.as_ref(),
                 );
                 Ok(())
             }
@@ -2714,6 +2758,7 @@ fn handle_proxy(
                     },
                     failure.status,
                     sent,
+                    miss_info.as_ref(),
                 );
                 Ok(())
             }
@@ -2721,119 +2766,239 @@ fn handle_proxy(
     }
 }
 
-/// Returns (status, bytes sent, failed-after-headers) when a cached
-/// response was served.
-fn try_serve_cached(
-    stream: &mut TcpStream,
-    state: &AppState,
-    request: &Request,
-    key: &CacheKey,
-    legacy_key: &CacheKey,
-) -> io::Result<Option<(u16, u64, bool)>> {
-    // Canonical key first, then pre-0.4.1 legacy keys so complete
-    // objects stored under a host variant / signed query keep serving.
-    let mut candidates = vec![key.clone(), legacy_key.clone()];
-    if let Some(indexed) = legacy_index_lookup(state, key) {
-        if !candidates.contains(&indexed) {
+/// Why a cache candidate was not served, for logs/metrics.
+#[derive(Debug, Clone)]
+struct MissInfo {
+    reason: &'static str,
+    coverage_percent: Option<f64>,
+}
+
+enum ServeOutcome {
+    /// (status, bytes sent, failed-after-headers)
+    Served(u16, u64, bool),
+    Miss(MissInfo),
+}
+
+/// Consolidate legacy/shard objects for this canonical key into the
+/// canonical object: rekey the best one when canonical is absent,
+/// merge the rest (partial coverage unions, complete wins). Runs
+/// before serving/fetching so a chunk fill never splits coverage
+/// across shard keys again. Incompatible objects are left in place
+/// and forgotten for this process to avoid retrying every request.
+fn migrate_legacy(state: &AppState, key: &CacheKey, legacy_key: &CacheKey) {
+    let mut candidates: Vec<CacheKey> = Vec::new();
+    if legacy_key != key {
+        candidates.push(legacy_key.clone());
+    }
+    for indexed in legacy_index_lookup(state, key) {
+        if &indexed != key && !candidates.contains(&indexed) {
             candidates.push(indexed);
         }
     }
-    // Multi-range: ignore Range and serve the full object with 200.
-    let range_header = request
-        .header("range")
-        .filter(|range| !is_multi_range(range));
-    for candidate_key in &candidates {
-        let Some(meta) = state.store.peek_meta(candidate_key)? else {
-            if candidate_key != key {
-                legacy_index_forget(state, key);
-            }
-            continue;
-        };
-        let mut effective_key = candidate_key.clone();
-        if candidate_key != key && meta.complete {
-            // Migrate once: future requests hit the canonical key
-            // directly and metadata no longer carries signed params.
+    if candidates.is_empty() {
+        return;
+    }
+    // Only objects that actually exist, best first (complete, then
+    // most coverage) so the rekey seed is the most useful one.
+    let mut existing: Vec<(CacheKey, ObjectMeta)> = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            state
+                .store
+                .peek_meta(&candidate)
+                .ok()
+                .flatten()
+                .map(|meta| (candidate, meta))
+        })
+        .collect();
+    existing.sort_by_key(|(_, meta)| {
+        (
+            std::cmp::Reverse(meta.complete),
+            std::cmp::Reverse(meta.stored_bytes()),
+        )
+    });
+    if state.store.peek_meta(key).ok().flatten().is_none() {
+        if let Some((seed, meta)) = existing.first().cloned() {
             if state
                 .store
                 .rekey(
-                    candidate_key,
+                    &seed,
                     key,
                     &canonical_host(&meta.host),
                     &redacted_path_and_query(&meta.path_and_query),
                 )
                 .unwrap_or(false)
             {
-                effective_key = key.clone();
+                existing.retain(|(candidate, _)| candidate != &seed);
             }
-            legacy_index_forget(state, key);
         }
-        let meta = state
-            .store
-            .peek_meta(&effective_key)
-            .ok()
-            .flatten()
-            .unwrap_or(meta);
-        let range = match range_header {
-            Some(header) => match parse_range(header, meta.length) {
-                Ok(range) => range,
-                // Unsatisfiable/malformed: let upstream answer, unless
-                // the object is complete and we can answer 416 exactly.
-                Err(_) if meta.complete => None,
-                Err(_) => continue,
-            },
-            None => None,
-        };
-        if !meta.complete && range.is_none() {
-            // Partial coverage cannot answer a full GET (or a bad range).
-            continue;
-        }
-        if !meta.is_fresh(now()) {
-            // Past its freshness window: revalidate upstream (the
-            // fill overwrites it) instead of serving stale bytes.
-            continue;
-        }
-        // Verify before serving any byte: whole-object SHA-256 for
-        // complete objects, per-interval SHA-256 for partial ranges.
-        // Corrupt data is dropped/quarantined and the caller refetches.
-        let (outcome, file) = match range {
-            Some(range) if !meta.complete => state.store.verify_range(&effective_key, range)?,
-            _ => state.store.verify_and_open(&effective_key)?,
-        };
-        state.metrics.note_integrity(outcome.status);
-        let (Some(meta), Some((file, _read_guard))) = (outcome.meta, file) else {
-            continue;
-        };
-        // _read_guard stays alive until after the serve below, so no
-        // commit can overwrite the verified bytes mid-response.
-        let _ = state.store.touch(&effective_key);
-        let (status, sent, result) = serve_open_file(
-            stream,
-            &state.metrics,
-            file,
-            meta.length,
-            range_header,
-            false,
-            meta.content_type
-                .as_deref()
-                .unwrap_or("application/octet-stream"),
-            "HIT",
-        );
-        return Ok(Some((status, sent, result.is_err())));
     }
-    Ok(None)
+    for (candidate, _) in &existing {
+        let _ = state.store.merge_into(key, candidate);
+    }
+    legacy_index_forget(state, key);
 }
 
-fn legacy_index_lookup(state: &AppState, canonical: &CacheKey) -> Option<CacheKey> {
+#[allow(clippy::too_many_arguments)]
+fn try_serve_cached(
+    stream: &mut TcpStream,
+    state: &AppState,
+    config: &Config,
+    request: &Request,
+    host: &str,
+    path: &str,
+    key: &CacheKey,
+    legacy_key: &CacheKey,
+) -> io::Result<ServeOutcome> {
+    migrate_legacy(state, key, legacy_key);
+    let Some(mut meta) = state.store.peek_meta(key)? else {
+        return Ok(ServeOutcome::Miss(MissInfo {
+            reason: "no-object",
+            coverage_percent: None,
+        }));
+    };
+    // Multi-range: ignore Range and serve the full object with 200.
+    let range_header = request
+        .header("range")
+        .filter(|range| !is_multi_range(range));
+    let range = match range_header {
+        Some(header) => match parse_range(header, meta.length) {
+            Ok(range) => range,
+            // Unsatisfiable/malformed: let upstream answer, unless
+            // the object is complete and we can answer 416 exactly.
+            Err(_) if meta.complete => None,
+            Err(_) => {
+                return Ok(ServeOutcome::Miss(MissInfo {
+                    reason: "range-unsatisfiable",
+                    coverage_percent: Some(meta.coverage_percent()),
+                }))
+            }
+        },
+        None => None,
+    };
+    if !meta.complete && range.is_none() {
+        // Partial coverage cannot answer a full GET (or a bad range).
+        return Ok(ServeOutcome::Miss(MissInfo {
+            reason: "partial-coverage",
+            coverage_percent: Some(meta.coverage_percent()),
+        }));
+    }
+    if !meta.is_fresh(now()) {
+        // Past its freshness window: conditional HEAD revalidation
+        // first. Same generation extends freshness and serves a HIT;
+        // gone/changed removes it; an inconclusive HEAD falls
+        // through to the upstream fetch, whose compatible chunk
+        // commit extends freshness instead of discarding.
+        match revalidate_stale(state, config, host, path, key, &meta) {
+            Revalidation::Fresh => {
+                meta = state.store.peek_meta(key)?.unwrap_or(meta);
+            }
+            Revalidation::Removed => {
+                return Ok(ServeOutcome::Miss(MissInfo {
+                    reason: "stale-removed",
+                    coverage_percent: Some(meta.coverage_percent()),
+                }))
+            }
+            Revalidation::Inconclusive => {
+                return Ok(ServeOutcome::Miss(MissInfo {
+                    reason: "stale",
+                    coverage_percent: Some(meta.coverage_percent()),
+                }))
+            }
+        }
+    }
+    // Verify before serving any byte: whole-object SHA-256 for
+    // complete objects, per-interval SHA-256 for partial ranges.
+    // Corrupt data is dropped/quarantined and the caller refetches.
+    let (outcome, file) = match range {
+        Some(range) if !meta.complete => state.store.verify_range(key, range)?,
+        _ => state.store.verify_and_open(key)?,
+    };
+    state.metrics.note_integrity(outcome.status);
+    let (Some(meta), Some((file, _read_guard))) = (outcome.meta, file) else {
+        return Ok(ServeOutcome::Miss(MissInfo {
+            reason: if outcome.status == VerifyStatus::CorruptRemoved {
+                "corrupt"
+            } else if !meta.complete {
+                "partial-coverage"
+            } else {
+                "no-object"
+            },
+            coverage_percent: Some(meta.coverage_percent()),
+        }));
+    };
+    // _read_guard stays alive until after the serve below, so no
+    // commit can overwrite the verified bytes mid-response.
+    let _ = state.store.touch(key);
+    let (status, sent, result) = serve_open_file(
+        stream,
+        &state.metrics,
+        file,
+        meta.length,
+        range_header,
+        false,
+        meta.content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream"),
+        "HIT",
+    );
+    Ok(ServeOutcome::Served(status, sent, result.is_err()))
+}
+
+enum Revalidation {
+    Fresh,
+    Removed,
+    Inconclusive,
+}
+
+fn revalidate_stale(
+    state: &AppState,
+    config: &Config,
+    host: &str,
+    path: &str,
+    key: &CacheKey,
+    meta: &ObjectMeta,
+) -> Revalidation {
+    let Ok((status_code, headers)) = head_upstream(state, config, host, path) else {
+        return Revalidation::Inconclusive;
+    };
+    match refresh_decision(meta, status_code, &headers, now()) {
+        RefreshDecision::Keep {
+            etag,
+            last_modified,
+            fresh_until,
+        } => {
+            let _ = state
+                .store
+                .mark_revalidated(key, meta, etag, last_modified, Some(fresh_until));
+            Revalidation::Fresh
+        }
+        RefreshDecision::Remove => {
+            if state.store.delete_if_generation(key, meta).unwrap_or(false) {
+                Revalidation::Removed
+            } else {
+                // Pinned or replaced since: fetch upstream; the
+                // complete object itself is never deleted here.
+                Revalidation::Inconclusive
+            }
+        }
+        RefreshDecision::Ignore => Revalidation::Inconclusive,
+    }
+}
+
+fn legacy_index_lookup(state: &AppState, canonical: &CacheKey) -> Vec<CacheKey> {
     let mut index = state.legacy_index.lock().unwrap_or_else(|e| e.into_inner());
     if index.is_none() {
-        let mut map = HashMap::new();
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for meta in state.store.list().unwrap_or_default() {
-            if !meta.complete {
-                continue;
-            }
+            // Complete and partial alike: shard partials hold real
+            // coverage that must merge, not redownload.
             let computed = CacheKey::new("microsoft", &meta.host, &meta.path_and_query, None);
             if computed.as_str() != meta.key {
-                map.insert(computed.as_str().to_owned(), meta.key.clone());
+                let entry = map.entry(computed.as_str().to_owned()).or_default();
+                if !entry.contains(&meta.key) {
+                    entry.push(meta.key.clone());
+                }
             }
         }
         *index = Some(map);
@@ -2841,7 +3006,8 @@ fn legacy_index_lookup(state: &AppState, canonical: &CacheKey) -> Option<CacheKe
     index
         .as_ref()
         .and_then(|map| map.get(canonical.as_str()))
-        .map(|key| CacheKey(key.clone()))
+        .map(|keys| keys.iter().map(|key| CacheKey(key.clone())).collect())
+        .unwrap_or_default()
 }
 
 fn legacy_index_forget(state: &AppState, canonical: &CacheKey) {
@@ -3665,6 +3831,7 @@ fn log(
     result: &str,
     status: u16,
     sent: u64,
+    miss: Option<&MissInfo>,
 ) {
     let observation = Observation {
         timestamp: now(),
@@ -3677,6 +3844,8 @@ fn log(
         cache_result: result.to_owned(),
         status,
         bytes_sent: sent,
+        miss_reason: miss.map(|info| info.reason.to_owned()),
+        coverage_percent: miss.and_then(|info| info.coverage_percent),
     };
     state.metrics.record(
         ActivityEvent {
@@ -3688,6 +3857,8 @@ fn log(
             result: observation.cache_result.clone(),
             status: observation.status,
             bytes_sent: observation.bytes_sent,
+            miss_reason: observation.miss_reason.clone(),
+            coverage_percent: observation.coverage_percent,
         },
         candidate,
     );

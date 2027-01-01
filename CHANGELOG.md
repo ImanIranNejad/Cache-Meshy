@@ -4,6 +4,33 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.8
+
+### Fixed
+- Windows Update files no longer redownload from the start: download
+  shards (`download.*`, `au.download.*`, `2.au.download.*`, ...) now
+  share one cache key per path, and objects stored under older shard
+  keys (complete or partial) are rekeyed and merged automatically.
+- Validator handling no longer wipes coverage when a shard drops or
+  reformats ETag/Last-Modified: a missing validator, or one
+  conflicting validator with the other matching, keeps partial
+  coverage; only a length change or both validators conflicting on a
+  mutable URL starts a new generation, and one incompatible chunk
+  never deletes a complete object. Immutable payload URLs
+  (hash/UUID/versioned Defender paths) plus the same length are
+  identity enough.
+- Stale objects revalidate with a conditional HEAD (and a compatible
+  upstream chunk extends freshness) instead of looping
+  stale -> fetch -> discard -> stale. Nightly refresh keeps objects
+  with missing validators and removes only on length change or a
+  real both-validator conflict.
+- Freshness honors `Age`/`Date`; immutable payloads get at least
+  thirty days instead of a short upstream `max-age` forcing constant
+  revalidation. `no-store`/`private`/`Set-Cookie` and the mutable
+  metadata cap are unchanged.
+- Misses record a reason and coverage percent in the observation
+  log, activity events, and metrics `miss_reasons` counters.
+
 ## 0.5.7
 
 ### Fixed

@@ -142,6 +142,10 @@ pub enum Freshness {
 
 pub const MUTABLE_METADATA_TTL_SECONDS: u64 = 300;
 pub const DEFAULT_FRESH_SECONDS: u64 = 7 * 86_400;
+/// Immutable payloads (hash/UUID/versioned URL) cannot change at
+/// their path, so a short upstream max-age must not force constant
+/// revalidation/redownload of multi-GB files.
+pub const IMMUTABLE_MIN_FRESH_SECONDS: u64 = 30 * 86_400;
 const MAX_FRESH_SECONDS: u64 = 30 * 86_400;
 
 /// Mutable metadata (XML/JSON/text manifests) changes in place at the
@@ -192,6 +196,7 @@ pub fn freshness(
     }
     let mut max_age: Option<u64> = None;
     let mut shared_max_age: Option<u64> = None;
+    let mut immutable_directive = false;
     if let Some(control) = headers.get("cache-control") {
         for directive in control.split(',') {
             let directive = directive.trim();
@@ -203,16 +208,40 @@ pub fn freshness(
                 "no-store" | "private" | "no-cache" => return Freshness::NoStore,
                 "max-age" => max_age = value.and_then(|v| v.parse().ok()),
                 "s-maxage" => shared_max_age = value.and_then(|v| v.parse().ok()),
+                "immutable" => immutable_directive = true,
                 _ => {}
             }
         }
     }
+    // Current age of the response: the Age header, or apparent age
+    // from Date when the CDN clock is behind ours. Freshness is
+    // what remains after that age, not a full max-age from now.
+    let age_header = headers
+        .get("age")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let apparent_age = headers
+        .get("date")
+        .and_then(|v| parse_http_date(v))
+        .map(|date| at.saturating_sub(date))
+        .unwrap_or(0);
+    let age = age_header.max(apparent_age);
     let mutable = is_mutable_metadata(path_and_query, content_type);
+    let immutable =
+        !mutable && (immutable_directive || crate::cache_key::is_immutable_payload(path_and_query));
     let mut until = match shared_max_age.or(max_age) {
         Some(0) => return Freshness::NoStore,
-        Some(age) => at.saturating_add(age.min(MAX_FRESH_SECONDS)),
+        Some(lifetime) => {
+            let remaining = lifetime.min(MAX_FRESH_SECONDS).saturating_sub(age);
+            if remaining == 0 && !immutable {
+                // Already stale on arrival; storing it would only
+                // force an immediate revalidation loop.
+                return Freshness::NoStore;
+            }
+            at.saturating_add(remaining)
+        }
         None => match headers.get("expires").and_then(|v| parse_http_date(v)) {
-            Some(expires) if expires <= at => return Freshness::NoStore,
+            Some(expires) if expires <= at && !immutable => return Freshness::NoStore,
             Some(expires) => expires.min(at.saturating_add(MAX_FRESH_SECONDS)),
             None if mutable => at.saturating_add(MUTABLE_METADATA_TTL_SECONDS),
             None => at.saturating_add(DEFAULT_FRESH_SECONDS),
@@ -220,6 +249,8 @@ pub fn freshness(
     };
     if mutable {
         until = until.min(at.saturating_add(MUTABLE_METADATA_TTL_SECONDS));
+    } else if immutable {
+        until = until.max(at.saturating_add(IMMUTABLE_MIN_FRESH_SECONDS));
     }
     Freshness::Store { fresh_until: until }
 }
@@ -330,23 +361,31 @@ pub fn refresh_decision(
             return RefreshDecision::Remove;
         }
     }
-    // A stored validator that changed or disappeared upstream means a
-    // new generation. A validator the stored object lacks may be
-    // filled in from this 200.
-    for (stored, upstream) in [
-        (&meta.etag, headers.get("etag")),
-        (&meta.last_modified, headers.get("last-modified")),
-    ] {
-        if let Some(stored) = stored {
-            match upstream {
-                Some(upstream) if upstream.trim() == stored.trim() => {}
-                _ => return RefreshDecision::Remove,
-            }
-        }
+    // Missing validators are no evidence of a new generation: CDN
+    // shards drop/reformat them between requests for the same file,
+    // and deleting on absence caused full redownloads. Remove only
+    // on a length change (above) or both validators conflicting on
+    // a mutable URL; immutable same-length payloads always keep and
+    // extend freshness.
+    let immutable = crate::cache_key::is_immutable_payload(&meta.path_and_query);
+    if !immutable
+        && crate::store::both_validators_conflict(
+            meta.etag.as_deref(),
+            meta.last_modified.as_deref(),
+            headers.get("etag").map(String::as_str),
+            headers.get("last-modified").map(String::as_str),
+        )
+    {
+        return RefreshDecision::Remove;
     }
     RefreshDecision::Keep {
-        etag: headers.get("etag").cloned(),
-        last_modified: headers.get("last-modified").cloned(),
+        // Fill gaps from the 200; never erase a stored validator
+        // just because this shard omitted it.
+        etag: headers.get("etag").cloned().or_else(|| meta.etag.clone()),
+        last_modified: headers
+            .get("last-modified")
+            .cloned()
+            .or_else(|| meta.last_modified.clone()),
         fresh_until,
     }
 }
@@ -513,15 +552,58 @@ mod tests {
             refresh_decision(&object, 404, &headers(&[]), at),
             RefreshDecision::Remove
         );
-        // Changed or missing stored validator on 200: stale.
-        assert_eq!(
+        // One changed or missing validator on 200: keep (shard
+        // format/omission differences are not a new generation).
+        assert!(matches!(
             refresh_decision(&object, 200, &headers(&[("etag", "\"gen2\"")]), at),
-            RefreshDecision::Remove
-        );
+            RefreshDecision::Keep { .. }
+        ));
+        match refresh_decision(&object, 200, &headers(&[]), at) {
+            RefreshDecision::Keep { etag, .. } => {
+                assert_eq!(etag.as_deref(), Some("\"gen1\""));
+            }
+            other => panic!("expected Keep, got {other:?}"),
+        }
+        // Both validators conflicting on a mutable URL: remove.
+        let mut both = meta("dl.microsoft.com", false, None);
+        both.last_modified = Some("Wed, 01 Jan 2027 00:00:00 GMT".to_owned());
         assert_eq!(
-            refresh_decision(&object, 200, &headers(&[]), at),
+            refresh_decision(
+                &both,
+                200,
+                &headers(&[
+                    ("etag", "\"gen2\""),
+                    ("last-modified", "Thu, 02 Jan 2027 00:00:00 GMT"),
+                    ("content-length", "10"),
+                ]),
+                at
+            ),
             RefreshDecision::Remove
         );
+        // Length change: remove. Immutable same-length: keep even
+        // when both validators disagree.
+        assert_eq!(
+            refresh_decision(&object, 200, &headers(&[("content-length", "11")]), at),
+            RefreshDecision::Remove
+        );
+        let mut immutable = both.clone();
+        immutable.path_and_query =
+            "/d/msdownload/update/software/defu/2026/12/am_delta.exe".to_owned();
+        assert!(matches!(
+            refresh_decision(
+                &immutable,
+                200,
+                &headers(&[
+                    ("etag", "\"gen2\""),
+                    ("last-modified", "Thu, 02 Jan 2027 00:00:00 GMT"),
+                    ("content-length", "10"),
+                    ("cache-control", "max-age=60"),
+                ]),
+                at
+            ),
+            RefreshDecision::Keep { fresh_until, .. }
+                if fresh_until >= at + IMMUTABLE_MIN_FRESH_SECONDS
+        ));
         // Same ETag, Last-Modified filled in from the 200.
         match refresh_decision(
             &object,
@@ -543,5 +625,67 @@ mod tests {
             }
             other => panic!("expected Keep, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod freshness_age_tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn age_and_date_consume_max_age() {
+        let at = 1_800_000_000;
+        // Age header: only the remainder is fresh.
+        assert_eq!(
+            freshness(
+                &headers(&[("cache-control", "max-age=3600"), ("age", "600")]),
+                "/f.cab",
+                None,
+                at
+            ),
+            Freshness::Store {
+                fresh_until: at + 3000
+            }
+        );
+        // Already older than max-age on arrival: do not store.
+        assert_eq!(
+            freshness(
+                &headers(&[("cache-control", "max-age=60"), ("age", "600")]),
+                "/f.cab",
+                None,
+                at
+            ),
+            Freshness::NoStore
+        );
+        // Immutable payload: short max-age/Age still gets the long
+        // minimum window instead of a revalidation loop.
+        assert_eq!(
+            freshness(
+                &headers(&[("cache-control", "max-age=60"), ("age", "600")]),
+                "/d/msdownload/update/software/defu/2026/12/am_delta.exe",
+                None,
+                at
+            ),
+            Freshness::Store {
+                fresh_until: at + IMMUTABLE_MIN_FRESH_SECONDS
+            }
+        );
+        // no-store still wins over immutable identity.
+        assert_eq!(
+            freshness(
+                &headers(&[("cache-control", "no-store")]),
+                "/d/msdownload/update/software/defu/2026/12/am_delta.exe",
+                None,
+                at
+            ),
+            Freshness::NoStore
+        );
     }
 }

@@ -102,16 +102,93 @@ impl CacheKey {
     }
 }
 
-/// Microsoft serves the same Delivery Optimization file from several
-/// host variants (dl.*, tlu.dl.*, msedge.b.tlu.dl.*, ...). For cache-key
-/// purposes they are one host; the allowlist still checks the original.
+/// Microsoft serves the same file from several host variants:
+/// Delivery Optimization (dl.*, tlu.dl.*, msedge.b.tlu.dl.*, ...) and
+/// Windows Update download shards (download.*, au.download.*,
+/// 2.au.download.*, 3.au.download.windowsupdate.com, ...). For
+/// cache-key purposes each family is one host, so the same path from
+/// a different shard is a HIT instead of a full redownload; the
+/// allowlist still checks the original host. Other windowsupdate.com
+/// hosts (ctldl.*, ...) keep their own identity.
 pub fn canonical_host(host: &str) -> String {
     let host = crate::allowlist::normalize_host(host);
     if host == "dl.delivery.mp.microsoft.com" || host.ends_with(".dl.delivery.mp.microsoft.com") {
         "dl.delivery.mp.microsoft.com".to_owned()
+    } else if host == "download.windowsupdate.com" || host.ends_with(".download.windowsupdate.com")
+    {
+        "download.windowsupdate.com".to_owned()
     } else {
         host
     }
+}
+
+/// True when the URL itself identifies one immutable payload
+/// generation, so same-length bytes at this path cannot be a
+/// different file: a Delivery Optimization file UUID, a long hex
+/// hash in a path segment/filename, or a versioned Defender update
+/// path (`.../defu/2026/12/...`). Used to accept validator format
+/// differences between CDN shards and to give such payloads a long
+/// freshness window.
+pub fn is_immutable_payload(path_and_query: &str) -> bool {
+    let path = path_and_query.split('?').next().unwrap_or("");
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for (index, segment) in segments.iter().enumerate() {
+        let lower = segment.to_ascii_lowercase();
+        // /filestreamingservice/files/<uuid>
+        if lower == "filestreamingservice"
+            && segments
+                .get(index + 1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("files"))
+            && segments.get(index + 2).is_some_and(|s| is_uuid(s))
+        {
+            return true;
+        }
+        // Versioned Defender path: .../defu/<yyyy>/<mm>/...
+        if lower == "defu"
+            && segments
+                .get(index + 1)
+                .is_some_and(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            && segments.get(index + 2).is_some_and(|s| {
+                (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return true;
+        }
+        if has_long_hex_run(segment) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_uuid(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('-').collect();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12]
+            .iter()
+            .zip(&parts)
+            .all(|(len, part)| part.len() == *len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// A run of at least 32 hex characters (a content hash) anywhere in
+/// the segment, e.g. `<sha256>.cab` or `am_delta_<hash>.exe`. The
+/// run must not be the whole segment being plain decimal digits.
+fn has_long_hex_run(segment: &str) -> bool {
+    let mut run = 0_usize;
+    let mut run_has_letter = false;
+    for byte in segment.bytes() {
+        if byte.is_ascii_hexdigit() {
+            run += 1;
+            run_has_letter |= byte.is_ascii_alphabetic();
+            if run >= 32 && run_has_letter {
+                return true;
+            }
+        } else {
+            run = 0;
+            run_has_letter = false;
+        }
+    }
+    false
 }
 
 pub fn canonical_path_and_query(input: &str) -> String {
@@ -239,6 +316,28 @@ mod tests {
             canonical_host("download.windowsupdate.com"),
             "download.windowsupdate.com"
         );
+        // Windows Update download shards share one key; other
+        // windowsupdate.com hosts do not collapse.
+        for shard in [
+            "au.download.windowsupdate.com",
+            "2.au.download.windowsupdate.com",
+            "3.au.download.windowsupdate.com",
+        ] {
+            assert_eq!(canonical_host(shard), "download.windowsupdate.com");
+            assert_eq!(
+                CacheKey::new("microsoft", shard, "/d/msdownload/x.cab", None),
+                CacheKey::new(
+                    "microsoft",
+                    "download.windowsupdate.com",
+                    "/d/msdownload/x.cab",
+                    None,
+                )
+            );
+        }
+        assert_eq!(
+            canonical_host("ctldl.windowsupdate.com"),
+            "ctldl.windowsupdate.com"
+        );
         // Legacy keys differ, which is why the read fallback exists.
         assert_ne!(
             a,
@@ -271,5 +370,32 @@ mod tests {
             redacted_path_and_query("/file?token=secret&x=1"),
             "/file?token=REDACTED&x=1"
         );
+    }
+}
+
+#[cfg(test)]
+mod immutable_tests {
+    use super::*;
+
+    #[test]
+    fn immutable_payload_paths_are_recognized() {
+        assert!(is_immutable_payload(
+            "/filestreamingservice/files/550117a4-8c0f-4d0d-9abc-0123456789ab?P4=x"
+        ));
+        assert!(is_immutable_payload(
+            "/d/msdownload/update/software/defu/2026/12/am_delta.exe"
+        ));
+        assert!(is_immutable_payload(
+            "/c/msdownload/update/software/updt/2026/12/0123456789abcdef0123456789abcdef01234567.cab"
+        ));
+        assert!(!is_immutable_payload(
+            "/msdownload/update/disallowedcertstl.cab"
+        ));
+        assert!(!is_immutable_payload(
+            "/d/msdownload/update/software/defu/am.exe"
+        ));
+        assert!(!is_immutable_payload(
+            "/file_12345678901234567890123456789012.cab"
+        ));
     }
 }

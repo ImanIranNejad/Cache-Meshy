@@ -16,6 +16,13 @@ pub struct Observation {
     pub cache_result: String,
     pub status: u16,
     pub bytes_sent: u64,
+    /// Why a candidate was not a HIT (no-object, stale,
+    /// partial-coverage, corrupt, ...), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_reason: Option<String>,
+    /// Stored coverage of the object at miss time, percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_percent: Option<f64>,
 }
 
 pub struct ObservationLog {

@@ -1093,3 +1093,220 @@ fn temp_failure_streams_uncached_and_self_target_is_rejected() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn windows_update_shards_hit_and_stale_revalidates() {
+    use cache_meshy::cache_key::CacheKey;
+    use cache_meshy::store::{ObjectMeta, Store};
+
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cache-meshy-shards-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let payload: String = (0..200)
+        .map(|i| char::from(b'0' + (i % 10) as u8))
+        .collect();
+    let defu = "/d/msdownload/update/software/defu/2026/12/am_delta.exe";
+
+    // Seed: stale complete object (freshness long past) and two
+    // legacy partial halves stored under different shard keys.
+    {
+        let store = Store::new(root.join("cache"));
+        let template = |key: &CacheKey, host: &str, path: &str| ObjectMeta {
+            key: key.as_str().to_owned(),
+            service: "microsoft".to_owned(),
+            host: host.to_owned(),
+            path_and_query: path.to_owned(),
+            length: 0,
+            etag: Some("\"gen1\"".to_owned()),
+            last_modified: Some("Wed, 01 Jan 2027 00:00:00 GMT".to_owned()),
+            content_type: None,
+            created_at: 0,
+            last_accessed_at: 0,
+            pinned: false,
+            sha256: None,
+            verified_at: None,
+            complete: false,
+            intervals: Vec::new(),
+            fresh_until: None,
+            revalidated_at: None,
+        };
+        let stale_path = "/d/msdownload/update/software/defu/2026/12/stale.exe";
+        let stale_key = CacheKey::new("microsoft", "download.windowsupdate.com", stale_path, None);
+        let temp = store.temp_path(&stale_key).unwrap();
+        fs::write(&temp, payload.as_bytes()).unwrap();
+        let mut meta = template(&stale_key, "download.windowsupdate.com", stale_path);
+        meta.length = 200;
+        meta.complete = true;
+        meta.fresh_until = Some(1_000);
+        store.commit_temp(&temp, meta).unwrap();
+
+        let merge_path = "/d/msdownload/update/software/defu/2026/12/merge.exe";
+        for (host, start) in [
+            ("au.download.windowsupdate.com", 0_u64),
+            ("2.au.download.windowsupdate.com", 100),
+        ] {
+            let legacy = CacheKey::legacy_new("microsoft", host, merge_path, None);
+            let temp = store.temp_path(&legacy).unwrap();
+            fs::write(&temp, &payload[start as usize..start as usize + 100]).unwrap();
+            assert!(store
+                .commit_chunk(&temp, template(&legacy, host, merge_path), 200, start)
+                .unwrap());
+        }
+    }
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let heads = Arc::new(AtomicUsize::new(0));
+    let (get_counter, head_counter) = (gets.clone(), heads.clone());
+    let upstream_payload = payload.clone();
+    thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let mut stream = stream.unwrap();
+            let payload = upstream_payload.clone();
+            let (get_counter, head_counter) = (get_counter.clone(), head_counter.clone());
+            thread::spawn(move || {
+                let mut buffer = [0_u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let host = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("host: ")
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                // Shards disagree on validator format/presence.
+                let etag = if host.starts_with("2.au.") {
+                    String::new()
+                } else if host.starts_with("3.au.") {
+                    "ETag: W/\"gen1\"\r\n".to_owned()
+                } else {
+                    "ETag: \"gen1\"\r\n".to_owned()
+                };
+                let validators = format!(
+                    "{etag}Last-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nCache-Control: max-age=3600\r\n"
+                );
+                if text.starts_with("HEAD ") {
+                    head_counter.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\n{validators}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        )
+                        .as_bytes(),
+                    );
+                    return;
+                }
+                get_counter.fetch_add(1, Ordering::Relaxed);
+                let range = text.lines().find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .map(str::to_owned)
+                });
+                let response = match range {
+                    Some(range) => {
+                        let (start, end) = range.trim().split_once('-').unwrap();
+                        let start: usize = start.parse().unwrap();
+                        let end: usize = if end.is_empty() {
+                            payload.len() - 1
+                        } else {
+                            end.parse().unwrap()
+                        };
+                        let body = &payload[start..=end];
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\n{validators}Content-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            payload.len(),
+                            body.len()
+                        )
+                    }
+                    None => format!(
+                        "HTTP/1.1 200 OK\r\n{validators}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    ),
+                };
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+
+    let config = Config {
+        cache_dir: root.join("cache"),
+        software_dir: root.join("software"),
+        catalog_path: root.join("software.toml"),
+        observation_log: root.join("observations.jsonl"),
+        metrics_path: root.join("metrics.json"),
+        microsoft_hosts: vec![
+            "*.download.windowsupdate.com".to_owned(),
+            "download.windowsupdate.com".to_owned(),
+        ],
+        unknown_host_policy: UnknownHostPolicy::Reject,
+        upstream_port,
+        upstream_connect_host: Some("127.0.0.1".to_owned()),
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(config));
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let proxy_state = state.clone();
+    thread::spawn(move || accept_loop(proxy, proxy_state, ListenerKind::Proxy));
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let management_address = management.local_addr().unwrap();
+    thread::spawn(move || accept_loop(management, state, ListenerKind::Management));
+
+    let body = |response: &str| response.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+    let get_range = |host: &str, path: &str, range: &str| {
+        request(
+            proxy_address,
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes={range}\r\n\r\n"),
+        )
+    };
+
+    // First shard fills half, second shard (no ETag upstream) fills
+    // the rest of the same canonical object.
+    let first = get_range("au.download.windowsupdate.com", defu, "0-99");
+    assert!(first.contains("X-Cache: MISS"), "{first}");
+    let second = get_range("2.au.download.windowsupdate.com", defu, "100-199");
+    assert!(second.contains("X-Cache: MISS"), "{second}");
+    assert_eq!(gets.load(Ordering::Relaxed), 2);
+    // Third shard: full HIT, no redownload.
+    let third = get_range("3.au.download.windowsupdate.com", defu, "0-199");
+    assert!(third.contains("X-Cache: HIT"), "{third}");
+    assert_eq!(body(&third), payload);
+    assert_eq!(gets.load(Ordering::Relaxed), 2);
+
+    // Stale complete object: one HEAD revalidation, then HITs resume
+    // with no GET and no further HEAD.
+    let stale_path = "/d/msdownload/update/software/defu/2026/12/stale.exe";
+    let stale = get_range("2.au.download.windowsupdate.com", stale_path, "0-199");
+    assert!(stale.contains("X-Cache: HIT"), "{stale}");
+    assert_eq!(body(&stale), payload);
+    assert_eq!(heads.load(Ordering::Relaxed), 1);
+    assert_eq!(gets.load(Ordering::Relaxed), 2);
+    let again = get_range("au.download.windowsupdate.com", stale_path, "0-99");
+    assert!(again.contains("X-Cache: HIT"), "{again}");
+    assert_eq!(heads.load(Ordering::Relaxed), 1);
+
+    // Legacy partial halves under two shard keys merge into one
+    // canonical object and serve without upstream traffic.
+    let merge_path = "/d/msdownload/update/software/defu/2026/12/merge.exe";
+    let merged = get_range("download.windowsupdate.com", merge_path, "0-199");
+    assert!(merged.contains("X-Cache: HIT"), "{merged}");
+    assert_eq!(body(&merged), payload);
+    assert_eq!(gets.load(Ordering::Relaxed), 2);
+
+    // Miss reasons are observable.
+    let metrics = request(
+        management_address,
+        "GET /api/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(metrics.contains("\"miss_reasons\""), "{metrics}");
+    assert!(metrics.contains("\"no-object\""), "{metrics}");
+    let log = fs::read_to_string(root.join("observations.jsonl")).unwrap();
+    assert!(log.contains("\"miss_reason\":\"no-object\""), "{log}");
+    assert!(log.contains("\"coverage_percent\""), "{log}");
+
+    let _ = fs::remove_dir_all(root);
+}
