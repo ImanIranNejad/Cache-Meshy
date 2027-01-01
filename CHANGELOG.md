@@ -4,6 +4,40 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.5
+
+### Fixed
+- Panel token prompt: concurrent 401 responses now share one masked
+  (password) prompt instead of stacked plain-text browser prompts; a
+  cancelled prompt is not re-shown on every auto-refresh, and a rejected
+  token is forgotten.
+- Panel settings: fractional GiB quotas and rate limits are shown and
+  kept exactly (untouched fields round-trip byte-for-byte instead of
+  being silently rounded), values are validated before sending (quota
+  order, ranges, nightly time, prefetch hosts), and Apply stays
+  disabled until settings have loaded.
+- Panel refresh: each section loads independently, so one failing
+  endpoint no longer blanks the whole panel; stale data is marked,
+  requests time out instead of hanging, an action invalidates an
+  in-flight refresh (which then reruns), and buttons show a consistent
+  busy/disabled state. Hidden views are not re-rendered, focus and
+  text selection survive auto-refresh, and searching resets the list
+  scroll position.
+- Panel numbers and labels: the cache-share ring excludes pass-through
+  traffic from its denominator, disk breakdowns are per disk, a
+  disabled nightly schedule no longer shows a next run, the storage
+  card shows the integrity and path details its title promises, prune
+  asks for confirmation, the clear confirmation states whether pinned
+  files are kept, and the footer matches the auto-refresh setting.
+  Persian labels for refresh, nightly statistics and request kinds are
+  corrected/localized.
+- Panel layout: toggle knob and flow animation follow the text
+  direction in both RTL and LTR, sparkline strokes are not distorted,
+  mobile grids cannot overflow, toasts fit small screens and are
+  announced to assistive technology, primary buttons keep contrast in
+  every palette, touch targets are at least 40px, and icon/search
+  controls have localized labels.
+
 ## 0.5.4
 
 ### Fixed
