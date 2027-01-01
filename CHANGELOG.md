@@ -9,6 +9,18 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.7.1
+
+### Added
+- MeshyGate now reports destination systems to the cache: the heartbeat
+  carries DHCP clients (hostname, IP, MAC), per-client steered
+  packets/bytes from an nft dynamic counter set, router hostname,
+  version and uptime (bounded to 64 clients, token-protected, LAN
+  only). The panel Server view lists network systems with steered
+  traffic, last report and last cache activity. Honest attribution:
+  steered requests appear in the activity log under the router IP
+  (SNAT), so per-system share comes from router counters.
+
 ## 0.7.0
 
 ### Added

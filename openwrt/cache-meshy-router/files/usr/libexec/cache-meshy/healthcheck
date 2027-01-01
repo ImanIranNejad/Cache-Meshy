@@ -26,7 +26,7 @@ while :; do
 	if [ -r "$token_file" ]; then
 		token=$(cat "$token_file")
 		wget -q -T 3 -O /dev/null --header="X-Cache-Meshy-Token: $token" --header="X-Cache-Meshy-Request: meshygate" --header="Content-Type: application/json" \
-			--post-data="{\"router_ip\":\"$(cm_lan_ip)\",\"healthy\":$(cm_state_get healthy | grep -q 1 && echo true || echo false),\"steering\":\"$(cm_state_get steering)\"}" \
+			--post-data="{\"router_ip\":\"$(cm_lan_ip)\",\"healthy\":$(cm_state_get healthy | grep -q 1 && echo true || echo false),\"steering\":\"$(cm_state_get steering)\",\"version\":\"$CM_VERSION\",\"hostname\":\"$(cat /proc/sys/kernel/hostname 2>/dev/null | tr -d '"\\')\",\"uptime_seconds\":$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0),\"clients\":$(cm_clients_json)}" \
 			"http://$cache_ip:$panel_port/api/router/heartbeat" 2>/dev/null
 	fi
 	sleep "$interval"

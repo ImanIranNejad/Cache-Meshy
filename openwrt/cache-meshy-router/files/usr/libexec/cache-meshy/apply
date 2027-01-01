@@ -30,10 +30,11 @@ done
 # fw4 include: set + DNAT/SNAT chains. Cache itself is exempt (no loop).
 cat > "$NFT.tmp" <<EOF
 set cache_meshy_v4 { type ipv4_addr; flags timeout; timeout 1h; }
+set cache_meshy_clients { type ipv4_addr; flags dynamic,timeout; timeout 1d; counter; }
 chain cache_meshy_dstnat {
 	type nat hook prerouting priority dstnat - 5; policy accept;
 	ip saddr $cache_ip return
-	ip daddr @cache_meshy_v4 tcp dport 80 counter dnat ip to $cache_ip:$cache_port
+	ip daddr @cache_meshy_v4 tcp dport 80 update @cache_meshy_clients { ip saddr counter } counter dnat ip to $cache_ip:$cache_port
 }
 chain cache_meshy_srcnat {
 	type nat hook postrouting priority srcnat - 5; policy accept;

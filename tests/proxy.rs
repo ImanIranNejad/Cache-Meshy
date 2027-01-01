@@ -296,12 +296,18 @@ fn management_token_protects_apis_but_not_panel_page_or_health() {
     assert!(sys.contains("\"processes\""), "{sys}");
     assert!(sys.contains("\"own_process\""), "{sys}");
     // MeshyGate heartbeat: token-protected, then visible via /api/router.
-    let hb_body = r#"{"router_ip":"192.168.1.100","healthy":true,"steering":"on"}"#;
+    let hb_body = r#"{"router_ip":"192.168.1.100","healthy":true,"steering":"on","version":"0.7.1","hostname":"router","uptime_seconds":3600,"clients":[{"ip":"192.168.1.150","mac":"aa:bb:cc:dd:ee:ff","hostname":"DESKTOP-TEST","steered_packets":10,"steered_bytes":1048576}]}"#;
     let hb = request(address, &format!("POST /api/router/heartbeat HTTP/1.1\r\nHost: localhost\r\nX-Cache-Meshy-Token: test-token\r\nX-Cache-Meshy-Request: meshygate\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", hb_body.len(), hb_body));
     assert!(hb.contains("200 OK"), "{hb}");
-    let router = request(address, "GET /api/router HTTP/1.1\r\nHost: localhost\r\nX-Cache-Meshy-Token: test-token\r\n\r\n");
+    let router = request(
+        address,
+        "GET /api/router HTTP/1.1\r\nHost: localhost\r\nX-Cache-Meshy-Token: test-token\r\n\r\n",
+    );
     assert!(router.contains("192.168.1.100"), "{router}");
     assert!(router.contains("\"steering\":\"on\""), "{router}");
+    assert!(router.contains("DESKTOP-TEST"), "{router}");
+    assert!(router.contains("aa:bb:cc:dd:ee:ff"), "{router}");
+    assert!(router.contains("\"steered_bytes\":1048576"), "{router}");
     let _ = fs::remove_dir_all(root);
 }
 

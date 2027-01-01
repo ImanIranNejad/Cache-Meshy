@@ -49,8 +49,14 @@ translations ship in `openwrt/luci-app-cache-meshy/po/fa/`.
 
 If the panel has a management token, put it on the router in
 `/etc/cache-meshy/token` (mode `0600`, never in UCI or the browser).
-MeshyGate then reports router IP, health and steering state to
-`POST /api/router/heartbeat`, and the panel Server view shows it.
+MeshyGate then reports router IP, health, steering state, hostname,
+version, uptime and the LAN systems (DHCP hostname/IP/MAC plus
+per-client steered packets/bytes from an nft counter set, at most 64
+clients) to `POST /api/router/heartbeat`. The panel Server view lists
+the systems with steered traffic, last report and last cache activity.
+Attribution note: steered requests appear in the activity log under
+the router IP (SNAT return path), so per-system share comes from the
+router counters, not the log.
 
 ## Rollback / uninstall
 

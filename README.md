@@ -122,4 +122,4 @@ Steer Microsoft downloads to the cache from your OpenWrt router with a LuCI page
 wget -qO- https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/openwrt/install-openwrt.sh | sh
 ```
 
-Then LuCI -> Services -> Cache-Meshy. Full guide: [docs/en/openwrt.md](docs/en/openwrt.md).
+With the optional token heartbeat, MeshyGate also reports each LAN system (hostname, IP, MAC) and its steered traffic to the panel Server view. Then LuCI -> Services -> Cache-Meshy. Full guide: [docs/en/openwrt.md](docs/en/openwrt.md).

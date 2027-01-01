@@ -107,4 +107,4 @@ curl http://127.0.0.1:8080/api/metrics
 wget -qO- https://raw.githubusercontent.com/ImanIranNejad/Cache-Meshy/main/openwrt/install-openwrt.sh | sh
 ```
 
-بعد در LuCI به Services -> Cache-Meshy بروید. راهنمای کامل: [docs/fa/openwrt.md](docs/fa/openwrt.md).
+با heartbeat اختیاری توکن‌دار، MeshyGate هر سیستم شبکه (نام، آی‌پی، مک) و ترافیک هدایت‌شده‌اش را هم به نمای «سرور» پنل گزارش می‌دهد. بعد در LuCI به Services -> Cache-Meshy بروید. راهنمای کامل: [docs/fa/openwrt.md](docs/fa/openwrt.md).

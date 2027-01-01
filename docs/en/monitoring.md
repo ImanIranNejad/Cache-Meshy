@@ -227,3 +227,5 @@ stays as `/var/lib/cache-meshy/bin/cache-meshy.prev`. The new version
 health-checks itself after the restart and rolls back automatically if
 it cannot serve. The root-owned CLI copy `/usr/local/bin/cache-meshy`
 is not changed by panel updates; rerun the installer to refresh it.
+
+MeshyGate heartbeat data (router status and LAN systems with per-client steered traffic) appears in the Server view; see [OpenWrt / MeshyGate](openwrt.md).

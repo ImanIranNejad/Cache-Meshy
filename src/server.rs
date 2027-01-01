@@ -799,11 +799,74 @@ fn handle_management(
         ("POST", "/api/router/heartbeat") => {
             let body: serde_json::Value =
                 serde_json::from_slice(&request.body).unwrap_or(serde_json::json!({}));
+            let now = crate::store::now();
+            let prev = state.router_heartbeat.lock().unwrap().clone();
+            let prev_clients = prev
+                .as_ref()
+                .and_then(|p| p.get("clients"))
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default();
+            // Bounded, sanitized client list from MeshyGate (DHCP +
+            // per-client steering counters). LAN-only data, token-gated.
+            let clients: Vec<serde_json::Value> = body
+                .get("clients")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(64)
+                        .filter_map(|c| {
+                            let ip: String = c
+                                .get("ip")?
+                                .as_str()?
+                                .chars()
+                                .filter(|ch| ch.is_ascii_digit() || *ch == '.')
+                                .take(45)
+                                .collect();
+                            if ip.is_empty() {
+                                return None;
+                            }
+                            let bytes = c
+                                .get("steered_bytes")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let prev_c = prev_clients
+                                .iter()
+                                .find(|p| p.get("ip").and_then(|v| v.as_str()) == Some(&ip));
+                            let prev_bytes = prev_c
+                                .and_then(|p| p.get("steered_bytes"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let active_at = if bytes > prev_bytes {
+                                now
+                            } else {
+                                prev_c
+                                    .and_then(|p| p.get("active_at"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                            };
+                            Some(serde_json::json!({
+                                "ip": ip,
+                                "mac": c.get("mac").and_then(|v| v.as_str()).unwrap_or("").chars().filter(|ch| ch.is_ascii_hexdigit() || *ch == ':').take(17).collect::<String>(),
+                                "hostname": c.get("hostname").and_then(|v| v.as_str()).unwrap_or("").chars().filter(|ch| !ch.is_control()).take(64).collect::<String>(),
+                                "steered_packets": c.get("steered_packets").and_then(|v| v.as_u64()).unwrap_or(0),
+                                "steered_bytes": bytes,
+                                "last_seen": now,
+                                "active_at": active_at,
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let clean = serde_json::json!({
                 "router_ip": body.get("router_ip").and_then(|v| v.as_str()).unwrap_or("").chars().take(45).collect::<String>(),
                 "healthy": body.get("healthy").and_then(|v| v.as_bool()).unwrap_or(false),
                 "steering": body.get("steering").and_then(|v| v.as_str()).unwrap_or("").chars().take(16).collect::<String>(),
-                "seen_at": crate::store::now(),
+                "version": body.get("version").and_then(|v| v.as_str()).unwrap_or("").chars().take(16).collect::<String>(),
+                "hostname": body.get("hostname").and_then(|v| v.as_str()).unwrap_or("").chars().filter(|ch| !ch.is_control()).take(64).collect::<String>(),
+                "uptime_seconds": body.get("uptime_seconds").and_then(|v| v.as_u64()).unwrap_or(0),
+                "clients": clients,
+                "seen_at": now,
             });
             *state.router_heartbeat.lock().unwrap() = Some(clean);
             send_json(stream, 200, &serde_json::json!({"ok": true}), false)
@@ -2243,7 +2306,12 @@ fn metrics_json(state: &AppState) -> serde_json::Value {
         object.insert("nightly".to_owned(), nightly_json(state));
         object.insert(
             "router".to_owned(),
-            state.router_heartbeat.lock().unwrap().clone().unwrap_or(serde_json::Value::Null),
+            state
+                .router_heartbeat
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(serde_json::Value::Null),
         );
         object.insert(
             "integrity".to_owned(),

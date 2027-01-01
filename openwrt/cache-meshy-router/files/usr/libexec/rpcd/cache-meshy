@@ -19,13 +19,8 @@ call)
 			"$(echo $counters | cut -d' ' -f2 | grep . || echo 0)" "$(cm_state_get last_check || echo 0)"
 		;;
 	clients)
-		printf '{"clients":['; first=1
-		while read -r expiry mac ip host rest; do
-			[ -n "$ip" ] || continue
-			[ $first = 1 ] || printf ','; first=0
-			printf '{"ip":"%s","mac":"%s","hostname":"%s"}' "$ip" "$mac" "$(echo "$host" | tr -d '"\\')"
-		done < /tmp/dhcp.leases 2>/dev/null
-		printf ']}\n'
+		printf '{"clients":%s}
+' "$(cm_clients_json)"
 		;;
 	restart)
 		/etc/init.d/cache-meshy restart >/dev/null 2>&1
