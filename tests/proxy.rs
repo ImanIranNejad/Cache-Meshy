@@ -67,7 +67,7 @@ released_at = "2026-01-01"
             } else {
                 stream
                     .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123456789",
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123456789",
                     )
                     .unwrap();
             }
@@ -270,7 +270,7 @@ fn corrupt_object_is_never_served_and_control_api_works() {
             let _ = stream.read(&mut buffer);
             stream
                 .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
                 )
                 .unwrap();
         }
@@ -403,7 +403,7 @@ fn settings_wizard_service_and_nightly_controls_work() {
             let _ = stream.read(&mut buffer);
             stream
                 .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\npref",
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\npref",
                 )
                 .unwrap();
         }
@@ -577,6 +577,8 @@ fn delivery_optimization_range_chunks_hit_for_second_client() {
                     verified_at: None,
                     complete: true,
                     intervals: Vec::new(),
+                    fresh_until: None,
+                    revalidated_at: None,
                 },
             )
             .unwrap();
@@ -612,13 +614,13 @@ fn delivery_optimization_range_chunks_hit_for_second_client() {
                         };
                         let body = &payload[start..=end];
                         format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             payload.len(),
                             body.len()
                         )
                     }
                     None => format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                         payload.len()
                     ),
                 };
@@ -856,11 +858,11 @@ fn proxy_loop_guard_port_framing_and_partial_errors() {
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
             } else if text.contains("/partial") {
                 // Promises 10 bytes, sends 4, then closes.
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd"
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd"
             } else if text.contains("/nobody") {
                 b"HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
             } else {
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
             };
             let _ = stream.write_all(response);
         }
@@ -1006,7 +1008,7 @@ fn temp_failure_streams_uncached_and_self_target_is_rejected() {
             let mut buffer = [0_u8; 4096];
             let _ = stream.read(&mut buffer);
             let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"gen1\"\r\nLast-Modified: Wed, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
             );
         }
     });

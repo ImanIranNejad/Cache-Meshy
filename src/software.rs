@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +128,46 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(crate::cache_key::hex(&hasher.finalize()))
 }
 
+pub enum SoftwareFile {
+    Missing,
+    /// Present but size or SHA-256 disagrees with the catalog: never
+    /// serve these bytes.
+    Corrupt,
+    /// Open file whose size and SHA-256 were just verified; serving
+    /// from this handle serves exactly the verified bytes.
+    Verified(File),
+}
+
+pub fn verify_and_open(
+    root: &Path,
+    app: &SoftwareApp,
+    version: &SoftwareVersion,
+) -> io::Result<SoftwareFile> {
+    let path = version_path(root, app, version);
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SoftwareFile::Missing),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() != version.size_bytes {
+        return Ok(SoftwareFile::Corrupt);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if !crate::cache_key::hex(&hasher.finalize()).eq_ignore_ascii_case(&version.sha256) {
+        return Ok(SoftwareFile::Corrupt);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(SoftwareFile::Verified(file))
+}
+
 pub fn verify_version(
     root: &Path,
     app: &SoftwareApp,
@@ -214,6 +254,40 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"abc").unwrap();
         assert!(verify_version(&root, &app, &app.versions[0]).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn verify_and_open_rejects_corrupt_installer() {
+        let root = std::env::temp_dir().join(format!(
+            "cache-meshy-software-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = app();
+        app.versions.truncate(1);
+        app.versions[0].sha256 =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_owned();
+        assert!(matches!(
+            verify_and_open(&root, &app, &app.versions[0]).unwrap(),
+            SoftwareFile::Missing
+        ));
+        let path = version_path(&root, &app, &app.versions[0]);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"abd").unwrap(); // same size, wrong hash
+        assert!(matches!(
+            verify_and_open(&root, &app, &app.versions[0]).unwrap(),
+            SoftwareFile::Corrupt
+        ));
+        fs::write(&path, b"abcd").unwrap(); // wrong size
+        assert!(matches!(
+            verify_and_open(&root, &app, &app.versions[0]).unwrap(),
+            SoftwareFile::Corrupt
+        ));
+        fs::write(&path, b"abc").unwrap();
+        assert!(matches!(
+            verify_and_open(&root, &app, &app.versions[0]).unwrap(),
+            SoftwareFile::Verified(_)
+        ));
         fs::remove_dir_all(root).unwrap();
     }
 }

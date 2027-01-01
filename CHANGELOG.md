@@ -4,6 +4,40 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.5.4
+
+### Fixed
+- Chunk commits verify every existing interval before merging or
+  splitting it, so a corrupt interval is dropped instead of being
+  laundered into a merged interval with a fresh hash; completing an
+  object re-verifies all intervals.
+- Generation identity compares both ETag and Last-Modified: a changed
+  or missing validator (or no validator at all) invalidates partial
+  reuse instead of mixing intervals from different generations.
+- Freshness headers are honored: `Cache-Control: no-store`/`private`/
+  `no-cache`, `Set-Cookie`, uncaptured `Vary`, and credentialed
+  requests are never stored; `max-age`/`Expires` bound how long a HIT
+  serves without revalidation, and mutable metadata (XML/JSON/text)
+  gets a five-minute TTL.
+- Software downloads verify size and SHA-256 before serving, and the
+  filename is percent-decoded safely (encoded separators/NUL are
+  rejected, so no path traversal).
+- Verify/serve races: a per-key read guard is held while verified
+  bytes are served, writers take the write side, and metadata writes
+  and quarantine recheck the generation first, so a commit cannot
+  overwrite a partial object mid-serve or be quarantined by a stale
+  check.
+- Nightly refresh filters candidates (pinned, redacted, not
+  allowlisted) before applying the limit, never refreshes or removes
+  pinned objects, updates validators only on a 200, and revalidates
+  complete objects longest-unrevalidated first.
+- Corrupt metadata is validated, quarantined as a pair, and treated
+  as a miss so the request falls back upstream; orphan halves are
+  swept and vanished files no longer fail listing.
+- Prune/clear recheck pinned status and size under the lock at delete
+  time; fill locks use a normalized range key and are cleaned up
+  instead of accumulating forever.
+
 ## 0.5.3
 
 ### Fixed

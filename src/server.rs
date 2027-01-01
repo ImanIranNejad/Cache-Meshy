@@ -2,12 +2,15 @@ use crate::allowlist::{is_allowed, parse_authority};
 use crate::cache_key::{canonical_host, redacted_path_and_query, CacheKey};
 use crate::config::{parse_prefetch_url, parse_time_of_day, Config, UnknownHostPolicy};
 use crate::disk::{dir_size_bounded, file_size, filesystem_for};
-use crate::maintenance::{is_due, local_clock, next_run_label, NightlyStatus};
+use crate::maintenance::{
+    freshness, is_due, local_clock, next_run_label, refresh_candidates, refresh_decision,
+    Freshness, NightlyStatus, RefreshDecision,
+};
 use crate::metrics::{ActivityEvent, Metrics};
 use crate::observation::{Observation, ObservationLog};
 use crate::panel::PANEL_HTML;
 use crate::range::{is_multi_range, parse_content_range, parse_range};
-use crate::software::{version_path, Catalog};
+use crate::software::{verify_and_open as verify_software, version_path, Catalog, SoftwareFile};
 use crate::store::{now, ObjectMeta, Store, VerifyStatus};
 use crate::update::{apply_update, check_latest, current_version, ReleaseInfo};
 use std::collections::HashMap;
@@ -39,7 +42,7 @@ pub struct AppState {
     runtime_state_path: PathBuf,
     pub store: Store,
     pub observations: ObservationLog,
-    fills: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    fills: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// canonical key -> pre-0.4.1 legacy key, built once from metadata
     /// so complete objects stored under a host variant / signed query
     /// are found (and rekeyed) instead of wasted.
@@ -95,7 +98,7 @@ impl AppState {
             runtime_state_path,
             store,
             observations,
-            fills: Mutex::new(HashMap::new()),
+            fills: Arc::new(Mutex::new(HashMap::new())),
             legacy_index: Mutex::new(None),
             metrics,
             cache_paused: AtomicBool::new(runtime.cache_stopped),
@@ -184,12 +187,96 @@ impl AppState {
         }
     }
 
-    fn fill_lock(&self, key: &CacheKey) -> Arc<Mutex<()>> {
+    fn fill_lock(&self, normalized_key: &str) -> FillGuard {
+        let lock = {
+            let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
+            fills
+                .entry(normalized_key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        FillGuard {
+            // Field order matters: the mutex guard drops first, then
+            // the registry entry is cleaned up.
+            // SAFETY: the Arc keeping the mutex alive is stored in
+            // the same guard and drops after the mutex guard.
+            guard: Some(unsafe {
+                std::mem::transmute::<
+                    std::sync::MutexGuard<'_, ()>,
+                    std::sync::MutexGuard<'static, ()>,
+                >(lock.lock().unwrap_or_else(|e| e.into_inner()))
+            }),
+            fills: self.fills.clone(),
+            key: normalized_key.to_owned(),
+            lock,
+        }
+    }
+}
+
+/// Held while one fill downloads. On drop the registry entry is
+/// removed when no waiter still holds it, so the fill-lock map does
+/// not grow forever with distinct objects/ranges.
+struct FillGuard {
+    guard: Option<std::sync::MutexGuard<'static, ()>>,
+    fills: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    key: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Drop for FillGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
         let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
-        fills
-            .entry(key.as_str().to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        // Only the registry and this guard reference the lock: no
+        // holder or waiter remains, so a future fill may create a
+        // fresh lock for the key.
+        if Arc::strong_count(&self.lock) == 2
+            && fills
+                .get(&self.key)
+                .is_some_and(|registered| Arc::ptr_eq(registered, &self.lock))
+        {
+            fills.remove(&self.key);
+        }
+    }
+}
+
+/// Canonical fill-lock key: the canonical object key plus the range
+/// parsed to numbers, so `bytes=0-99`, `bytes = 0 - 99` and
+/// `BYTES=0-99` coalesce instead of downloading twice. Unparseable
+/// ranges fall back to their trimmed lowercase form.
+fn fill_lock_key(key: &CacheKey, range_header: Option<&str>) -> String {
+    match range_header {
+        None => key.as_str().to_owned(),
+        Some(range) => {
+            let compact: String = range
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let normalized = compact
+                .strip_prefix("bytes=")
+                .and_then(|spec| spec.split_once('-'))
+                .and_then(|(start, end)| {
+                    let start = if start.is_empty() {
+                        None
+                    } else {
+                        Some(start.parse::<u64>().ok()?)
+                    };
+                    let end = if end.is_empty() {
+                        None
+                    } else {
+                        Some(end.parse::<u64>().ok()?)
+                    };
+                    Some(match (start, end) {
+                        (Some(start), Some(end)) => format!("{start}-{end}"),
+                        (Some(start), None) => format!("{start}-"),
+                        (None, Some(suffix)) => format!("-{suffix}"),
+                        (None, None) => return None,
+                    })
+                })
+                .unwrap_or(compact);
+            format!("{}:{normalized}", key.as_str())
+        }
     }
 }
 
@@ -1219,32 +1306,44 @@ fn run_nightly(state: &AppState, scheduled: bool) {
     //    usable (signed/redacted paths cannot be reconstructed). Stale
     //    objects are removed so the next client refetches fresh bytes.
     if config.nightly.refresh_recent && config.nightly.refresh_limit > 0 {
-        let mut objects = state.store.list().unwrap_or_default();
-        objects.sort_by_key(|a| std::cmp::Reverse(a.last_accessed_at));
-        for meta in objects.into_iter().take(config.nightly.refresh_limit) {
-            if meta.path_and_query.contains("REDACTED")
-                || !is_allowed(&config.microsoft_hosts, &meta.host)
-            {
-                continue;
-            }
+        // Filter (pinned, redacted, not allowlisted) before applying
+        // the limit; complete objects longest-unrevalidated first.
+        let objects = refresh_candidates(
+            state.store.list().unwrap_or_default(),
+            &config.microsoft_hosts,
+            config.nightly.refresh_limit,
+        );
+        for meta in objects {
             status.refresh_checked += 1;
             match head_upstream(state, &config, &meta.host, &meta.path_and_query) {
                 Ok((status_code, headers)) => {
-                    let length_changed = headers
-                        .get("content-length")
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .is_some_and(|len| len != meta.length);
-                    let etag_changed = match (&meta.etag, headers.get("etag")) {
-                        (Some(old), Some(new)) => old != new,
-                        _ => false,
-                    };
-                    if (status_code == 404 || status_code == 410 || length_changed || etag_changed)
-                        && state
-                            .store
-                            .delete(&CacheKey(meta.key.clone()))
-                            .unwrap_or(false)
-                    {
-                        status.refresh_stale_removed += 1;
+                    match refresh_decision(&meta, status_code, &headers, now()) {
+                        RefreshDecision::Remove => {
+                            // Rechecked under lock: never removes a
+                            // pinned or since-replaced generation.
+                            if state
+                                .store
+                                .delete_if_generation(&CacheKey(meta.key.clone()), &meta)
+                                .unwrap_or(false)
+                            {
+                                status.refresh_stale_removed += 1;
+                            }
+                        }
+                        RefreshDecision::Keep {
+                            etag,
+                            last_modified,
+                            fresh_until,
+                        } => {
+                            // Validators update only on this 200.
+                            let _ = state.store.mark_revalidated(
+                                &CacheKey(meta.key.clone()),
+                                &meta,
+                                etag,
+                                last_modified,
+                                Some(fresh_until),
+                            );
+                        }
+                        RefreshDecision::Ignore => {}
                     }
                 }
                 Err(_) => status.errors += 1,
@@ -1316,7 +1415,7 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool
             .peek_meta(k)
             .ok()
             .flatten()
-            .is_some_and(|meta| meta.complete)
+            .is_some_and(|meta| meta.complete && meta.is_fresh(now()))
     });
     if already_complete {
         return Ok(false);
@@ -1836,10 +1935,17 @@ fn serve_software(
     path: &str,
 ) -> io::Result<()> {
     let config = state.config();
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() != 4 {
+    // Percent-decode each segment separately and reject anything that
+    // decodes to a separator/NUL, so an encoded name can match the
+    // catalog but can never traverse out of the software directory.
+    let parts: Option<Vec<String>> = path
+        .trim_start_matches('/')
+        .split('/')
+        .map(percent_decode_segment)
+        .collect();
+    let Some(parts) = parts.filter(|parts| parts.len() == 4) else {
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
-    }
+    };
     let catalog = match Catalog::load(&config.catalog_path) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -1847,7 +1953,7 @@ fn serve_software(
             return send_text(stream, 500, "Internal Server Error", &error, &[]).map(|_| ());
         }
     };
-    let Some((app, version)) = catalog.find(parts[1], parts[2]) else {
+    let Some((app, version)) = catalog.find(&parts[1], &parts[2]) else {
         record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
     };
@@ -1855,43 +1961,54 @@ fn serve_software(
         record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
         return send_text(stream, 404, "Not Found", "not found\n", &[]).map(|_| ());
     }
-    let file_path = version_path(&config.software_dir, app, version);
-    if !file_path.exists() {
-        record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
-        return send_text(
-            stream,
-            404,
-            "Not Found",
-            "installer not downloaded yet\n",
-            &[],
-        )
-        .map(|_| ());
-    }
-    let (status, sent, result) = serve_file(
+    // Size and SHA-256 are verified before any byte is served, and
+    // the verified handle is what gets served.
+    let file = match verify_software(&config.software_dir, app, version) {
+        Ok(SoftwareFile::Verified(file)) => file,
+        Ok(SoftwareFile::Missing) => {
+            record_software(state, stream, request, path, "SOFTWARE-ERROR", 404, 0);
+            return send_text(
+                stream,
+                404,
+                "Not Found",
+                "installer not downloaded yet\n",
+                &[],
+            )
+            .map(|_| ());
+        }
+        Ok(SoftwareFile::Corrupt) => {
+            record_software(state, stream, request, path, "SOFTWARE-ERROR", 500, 0);
+            return send_text(
+                stream,
+                500,
+                "Internal Server Error",
+                "installer failed integrity check\n",
+                &[],
+            )
+            .map(|_| ());
+        }
+        Err(_) => {
+            record_software(state, stream, request, path, "SOFTWARE-ERROR", 500, 0);
+            return send_text(
+                stream,
+                500,
+                "Internal Server Error",
+                "cannot read file\n",
+                &[],
+            )
+            .map(|_| ());
+        }
+    };
+    let (status, sent, result) = serve_open_file(
         stream,
         &state.metrics,
-        &file_path,
+        file,
         version.size_bytes,
         request.header("range"),
         request.method == "HEAD",
         "application/octet-stream",
         "SOFTWARE",
     );
-    if status == 0 {
-        // The file could not be opened; nothing was sent yet.
-        record_software(state, stream, request, path, "SOFTWARE-ERROR", 500, 0);
-        return send_text(
-            stream,
-            500,
-            "Internal Server Error",
-            "cannot read file\n",
-            &[],
-        )
-        .map(|_| ());
-    }
-    // Headers are already on the wire: a mid-body failure is logged
-    // with the bytes actually sent, never answered with a second
-    // error response appended to the partial body.
     record_software(
         state,
         stream,
@@ -1906,6 +2023,34 @@ fn serve_software(
         sent,
     );
     Ok(())
+}
+
+/// Decode one URL path segment. Rejects bad escapes, invalid UTF-8,
+/// and decoded `/`, `\\` or NUL (path traversal), plus literal
+/// backslashes. `+` stays literal, as it should in a path.
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = segment.get(i + 1..i + 3)?;
+                decoded.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'\\' => return None,
+            byte => {
+                decoded.push(byte);
+                i += 1;
+            }
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.contains('/') || decoded.contains('\\') || decoded.contains('\0') {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn record_software(
@@ -2038,18 +2183,11 @@ fn handle_proxy(
     // wait, then re-check the cache instead of downloading the same
     // bytes again. Distinct Delivery Optimization ranges use distinct
     // locks, so parallel chunk downloads never serialize on each other.
-    let fill_lock = if caching_active && request.method == "GET" {
-        let lock_key = match range_header {
-            Some(range) => CacheKey(format!("{}:{range}", key.as_str())),
-            None => key.clone(),
-        };
-        Some(state.fill_lock(&lock_key))
+    let _fill_guard = if caching_active && request.method == "GET" {
+        Some(state.fill_lock(&fill_lock_key(&key, range_header)))
     } else {
         None
     };
-    let _fill_guard = fill_lock
-        .as_ref()
-        .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
     if caching_active && request.method == "GET" {
         if let Some((status, sent, partial)) =
             try_serve_cached(stream, state, request, &key, &legacy_key)?
@@ -2222,6 +2360,11 @@ fn try_serve_cached(
             // Partial coverage cannot answer a full GET (or a bad range).
             continue;
         }
+        if !meta.is_fresh(now()) {
+            // Past its freshness window: revalidate upstream (the
+            // fill overwrites it) instead of serving stale bytes.
+            continue;
+        }
         // Verify before serving any byte: whole-object SHA-256 for
         // complete objects, per-interval SHA-256 for partial ranges.
         // Corrupt data is dropped/quarantined and the caller refetches.
@@ -2230,9 +2373,11 @@ fn try_serve_cached(
             _ => state.store.verify_and_open(&effective_key)?,
         };
         state.metrics.note_integrity(outcome.status);
-        let (Some(meta), Some(file)) = (outcome.meta, file) else {
+        let (Some(meta), Some((file, _read_guard))) = (outcome.meta, file) else {
             continue;
         };
+        // _read_guard stays alive until after the serve below, so no
+        // commit can overwrite the verified bytes mid-response.
         let _ = state.store.touch(&effective_key);
         let (status, sent, result) = serve_open_file(
             stream,
@@ -2473,6 +2618,39 @@ fn fetch_upstream(
             total <= config.quotas.microsoft_bytes
                 && content_length.map_or(true, |len| len == range.len())
         });
+    // Freshness/privacy: no-store/private/no-cache, Set-Cookie, an
+    // uncaptured Vary, or a request carrying credentials/cookies is
+    // never stored. Mutable metadata gets a short TTL.
+    let request_private = request.header("authorization").is_some()
+        || request.header("cookie").is_some()
+        || request.header("cache-control").is_some_and(|cc| {
+            cc.split(',').any(|d| {
+                matches!(
+                    d.trim()
+                        .split('=')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "no-store" | "no-cache"
+                )
+            })
+        });
+    let fresh_until = if request_private {
+        None
+    } else {
+        match freshness(
+            &headers,
+            path,
+            headers.get("content-type").map(String::as_str),
+            now(),
+        ) {
+            Freshness::Store { fresh_until } => Some(fresh_until),
+            Freshness::NoStore => None,
+        }
+    };
+    let store_full = store_full && fresh_until.is_some();
+    let store_chunk = store_chunk && fresh_until.is_some();
     let can_store = store_full || store_chunk;
     let mut temp_file = None;
     let mut temp_path = None;
@@ -2506,6 +2684,10 @@ fn fetch_upstream(
         // 3xx with nowhere to go; the redirect itself is never stored.
         "location",
         "content-disposition",
+        "cache-control",
+        "expires",
+        "set-cookie",
+        "vary",
     ] {
         if let Some(value) = headers.get(name) {
             response_head.push_str(&format!("{}: {}\r\n", title_case(name), value));
@@ -2600,6 +2782,8 @@ fn fetch_upstream(
             verified_at: None,
             complete: true,
             intervals: Vec::new(),
+            fresh_until,
+            revalidated_at: None,
         };
         // The client already has the full body. A commit failure now
         // (disk full, rename race) only loses the cache entry; it must
@@ -2892,35 +3076,6 @@ fn copy_chunked(
         }
     }
     (sent, Ok(()))
-}
-
-/// Serve a file from disk. Returns (status, bytes sent, result);
-/// status 0 means nothing was sent yet (the file could not be
-/// opened), so the caller may still send an error response.
-#[allow(clippy::too_many_arguments)]
-fn serve_file(
-    stream: &mut TcpStream,
-    metrics: &Metrics,
-    path: &Path,
-    total: u64,
-    range_header: Option<&str>,
-    head_only: bool,
-    content_type: &str,
-    cache_result: &str,
-) -> (u16, u64, io::Result<()>) {
-    match File::open(path) {
-        Ok(file) => serve_open_file(
-            stream,
-            metrics,
-            file,
-            total,
-            range_header,
-            head_only,
-            content_type,
-            cache_result,
-        ),
-        Err(error) => (0, 0, Err(error)),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3301,5 +3456,44 @@ mod tests {
         assert_eq!(sent, 4);
         assert!(result.is_err());
         assert_eq!(client, b"abcd");
+    }
+    #[test]
+    fn percent_decode_segment_blocks_traversal() {
+        assert_eq!(
+            percent_decode_segment("setup%20v1.exe").as_deref(),
+            Some("setup v1.exe")
+        );
+        assert_eq!(
+            percent_decode_segment("a+b.exe").as_deref(),
+            Some("a+b.exe")
+        );
+        for bad in [
+            "..%2fsecret",
+            "%2e%2e%5csecret",
+            "a%00b",
+            "%zz",
+            "%2",
+            "a\\b",
+        ] {
+            assert_eq!(percent_decode_segment(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn fill_lock_key_normalizes_range() {
+        let key = CacheKey::new("microsoft", "example.com", "/f", None);
+        assert_eq!(
+            fill_lock_key(&key, Some("bytes=0-99")),
+            fill_lock_key(&key, Some("BYTES = 0 - 99"))
+        );
+        assert_eq!(
+            fill_lock_key(&key, Some("bytes=-100")),
+            format!("{}:-100", key.as_str())
+        );
+        assert_ne!(
+            fill_lock_key(&key, Some("bytes=0-99")),
+            fill_lock_key(&key, Some("bytes=100-199"))
+        );
+        assert_eq!(fill_lock_key(&key, None), key.as_str());
     }
 }

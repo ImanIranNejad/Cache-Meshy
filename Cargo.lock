@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "cache-meshy"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "serde",
  "serde_json",

@@ -2,11 +2,12 @@ use crate::cache_key::{hex, CacheKey};
 use crate::range::ByteRange;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -16,7 +17,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Adjacent intervals are merged (hash recomputed) up to a cap so a
 /// multi-GB Delivery Optimization file does not grow tens of thousands
 /// of metadata entries, while verifying a served range stays cheap.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interval {
     pub start: u64,
     pub end_inclusive: u64,
@@ -66,6 +67,15 @@ pub struct ObjectMeta {
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intervals: Vec<Interval>,
+    /// Unix time after which a HIT must revalidate upstream instead of
+    /// serving. Set from freshness headers, and capped short for
+    /// mutable metadata. `None` on legacy/immutable payloads, which
+    /// nightly revalidation covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_until: Option<u64>,
+    /// Last successful upstream revalidation (nightly HEAD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revalidated_at: Option<u64>,
 }
 
 impl ObjectMeta {
@@ -85,6 +95,95 @@ impl ObjectMeta {
             self.stored_bytes() as f64 * 100.0 / self.length as f64
         }
     }
+}
+
+impl ObjectMeta {
+    pub fn is_fresh(&self, at: u64) -> bool {
+        self.fresh_until.map_or(true, |until| until > at)
+    }
+}
+
+/// Validators identify one generation of an object. For partial reuse
+/// both ETag and Last-Modified must agree: a validator present on one
+/// side and missing on the other, or changed, means the bytes may
+/// belong to a different generation and must not be mixed. At least
+/// one validator must be present at all.
+pub fn validators_match(
+    old_etag: Option<&str>,
+    old_modified: Option<&str>,
+    new_etag: Option<&str>,
+    new_modified: Option<&str>,
+) -> bool {
+    fn norm(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let (oe, ne) = (norm(old_etag), norm(new_etag));
+    let (om, nm) = (norm(old_modified), norm(new_modified));
+    oe == ne && om == nm && (oe.is_some() || om.is_some())
+}
+
+/// Identity of a stored generation for recheck-before-write purposes:
+/// plain equality, including both validators being absent (unlike
+/// partial reuse, which requires a validator to mix intervals).
+pub fn same_generation(a: &ObjectMeta, b: &ObjectMeta) -> bool {
+    fn norm(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    a.length == b.length
+        && a.complete == b.complete
+        && norm(a.etag.as_deref()) == norm(b.etag.as_deref())
+        && norm(a.last_modified.as_deref()) == norm(b.last_modified.as_deref())
+        && a.sha256 == b.sha256
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn clean_field(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| c.is_control())
+}
+
+/// Structural validation of on-disk metadata. Anything failing this is
+/// corrupt: the pair is quarantined and the caller falls back upstream
+/// instead of trusting (or crashing on) it.
+pub fn validate_meta(meta: &ObjectMeta, key: &CacheKey) -> bool {
+    if meta.key != key.as_str()
+        || CacheKey::parse(&meta.key).is_none()
+        || !clean_field(&meta.service)
+        || !clean_field(&meta.host)
+        || !clean_field(&meta.path_and_query)
+        || meta.etag.as_deref().is_some_and(|v| !clean_field(v))
+        || meta
+            .last_modified
+            .as_deref()
+            .is_some_and(|v| !clean_field(v))
+        || meta
+            .content_type
+            .as_deref()
+            .is_some_and(|v| !clean_field(v))
+        || meta.sha256.as_deref().is_some_and(|v| !is_sha256(v))
+    {
+        return false;
+    }
+    if meta.complete {
+        return meta.intervals.is_empty();
+    }
+    if meta.length == 0 {
+        return false;
+    }
+    let mut previous_end: Option<u64> = None;
+    for interval in &meta.intervals {
+        if interval.start > interval.end_inclusive
+            || interval.end_inclusive >= meta.length
+            || !is_sha256(&interval.sha256)
+            || previous_end.is_some_and(|end| interval.start <= end)
+        {
+            return false;
+        }
+        previous_end = Some(interval.end_inclusive);
+    }
+    true
 }
 
 pub fn coverage_bytes(intervals: &[Interval]) -> u64 {
@@ -175,20 +274,44 @@ pub struct RemovalOutcome {
     pub bytes: u64,
 }
 
+// Transient return value, never stored in bulk.
+#[allow(clippy::large_enum_variant)]
+enum VerifyStep {
+    Done((VerifyOutcome, Option<(File, KeyReadGuard)>)),
+    Retry,
+}
+
 #[derive(Debug, Clone)]
 pub struct InventoryItem {
     pub meta: ObjectMeta,
     pub actual_length: Option<u64>,
 }
 
+/// Read guard for one object, held while its verified bytes are
+/// served. Writers (chunk/full commit, delete, quarantine) take the
+/// write side, so a serve can never observe a half-overwritten sparse
+/// file or a replaced generation. Dropping the guard releases it.
+pub struct KeyReadGuard {
+    _guard: std::sync::RwLockReadGuard<'static, ()>,
+    // Keeps the lock alive for the guard's lifetime; the registry only
+    // holds a Weak, so idle keys do not accumulate.
+    _lock: Arc<RwLock<()>>,
+}
+
+struct KeyWriteGuard {
+    _guard: std::sync::RwLockWriteGuard<'static, ()>,
+    _lock: Arc<RwLock<()>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
-    /// Serializes metadata/sparse-file mutation (chunk commits, corrupt
-    /// interval removal). Downloads themselves stream to per-request temp
-    /// files outside this lock, so parallel Delivery Optimization
-    /// connections for one object do not stall each other.
+    /// Serializes metadata mutation. Downloads stream to per-request
+    /// temp files outside this lock, so parallel Delivery Optimization
+    /// connections for one object do not stall each other. Lock order
+    /// is always per-key lock first, then this one.
     mutation: Arc<Mutex<()>>,
+    key_locks: Arc<Mutex<HashMap<String, Weak<RwLock<()>>>>>,
 }
 
 impl Store {
@@ -196,11 +319,50 @@ impl Store {
         Self {
             root,
             mutation: Arc::new(Mutex::new(())),
+            key_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.mutation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn key_lock(&self, key: &CacheKey) -> Arc<RwLock<()>> {
+        let mut locks = self.key_locks.lock().unwrap_or_else(|e| e.into_inner());
+        // Opportunistically drop dead entries so the registry cannot
+        // grow without bound over distinct keys.
+        if locks.len() > 1024 {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(lock) = locks.get(key.as_str()).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(RwLock::new(()));
+        locks.insert(key.as_str().to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn read_guard(&self, key: &CacheKey) -> KeyReadGuard {
+        let lock = self.key_lock(key);
+        // SAFETY of the transmute: the guard borrows the lock, and the
+        // Arc keeping it alive is stored in the same struct, declared
+        // after the guard so it drops last.
+        let guard: std::sync::RwLockReadGuard<'static, ()> =
+            unsafe { std::mem::transmute(lock.read().unwrap_or_else(|e| e.into_inner())) };
+        KeyReadGuard {
+            _guard: guard,
+            _lock: lock,
+        }
+    }
+
+    fn write_guard(&self, key: &CacheKey) -> KeyWriteGuard {
+        let lock = self.key_lock(key);
+        let guard: std::sync::RwLockWriteGuard<'static, ()> =
+            unsafe { std::mem::transmute(lock.write().unwrap_or_else(|e| e.into_inner())) };
+        KeyWriteGuard {
+            _guard: guard,
+            _lock: lock,
+        }
     }
 
     pub fn peek_meta(&self, key: &CacheKey) -> io::Result<Option<ObjectMeta>> {
@@ -231,124 +393,234 @@ impl Store {
     }
 
     pub fn get(&self, key: &CacheKey) -> io::Result<Option<(ObjectMeta, PathBuf)>> {
-        let meta_path = self.meta_path(key);
+        let Some(meta) = self.read_meta(key)? else {
+            return Ok(None);
+        };
         let data_path = self.data_path(key);
-        if !meta_path.exists() || !data_path.exists() {
-            return Ok(None);
+        match fs::metadata(&data_path) {
+            Ok(m) if m.len() == meta.length => Ok(Some((meta, data_path))),
+            Ok(_) => {
+                // Length disagrees with metadata: corrupt pair.
+                let _write = self.write_guard(key);
+                let _guard = self.lock();
+                if let Some(fresh) = self.read_meta_locked(key)? {
+                    if fs::metadata(&data_path).map_or(true, |m| m.len() != fresh.length) {
+                        self.quarantine_locked(key)?;
+                    }
+                }
+                Ok(None)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
-        let meta: ObjectMeta = serde_json::from_slice(&fs::read(&meta_path)?)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if fs::metadata(&data_path)?.len() != meta.length {
-            return Ok(None);
-        }
-        Ok(Some((meta, data_path)))
     }
 
+    /// Read and validate metadata. Corrupt metadata quarantines the
+    /// pair and reports a miss, so callers fall back upstream instead
+    /// of failing the request. Callers already holding the mutation
+    /// lock must use `read_meta_locked`.
     fn read_meta(&self, key: &CacheKey) -> io::Result<Option<ObjectMeta>> {
+        let _guard = self.lock();
+        self.read_meta_locked(key)
+    }
+
+    fn read_meta_locked(&self, key: &CacheKey) -> io::Result<Option<ObjectMeta>> {
         let meta_path = self.meta_path(key);
-        if !meta_path.exists() {
-            return Ok(None);
+        let bytes = match fs::read(&meta_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let parsed: Result<ObjectMeta, _> = serde_json::from_slice(&bytes);
+        match parsed {
+            Ok(meta) if validate_meta(&meta, key) => Ok(Some(meta)),
+            _ => {
+                // Generation recheck: if the file changed since the
+                // read (a commit landed), judge the new bytes instead
+                // of quarantining a healthy object.
+                match fs::read(&meta_path) {
+                    Ok(fresh) if fresh != bytes => {
+                        return match serde_json::from_slice::<ObjectMeta>(&fresh) {
+                            Ok(meta) if validate_meta(&meta, key) => Ok(Some(meta)),
+                            _ => {
+                                self.quarantine_locked(key)?;
+                                Ok(None)
+                            }
+                        };
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+                self.quarantine_locked(key)?;
+                Ok(None)
+            }
         }
-        let meta: ObjectMeta = serde_json::from_slice(&fs::read(&meta_path)?)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if meta.key != key.as_str() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "cache metadata key mismatch",
-            ));
-        }
-        Ok(Some(meta))
     }
 
     /// Verify length and SHA-256 before an object may be served.
     /// Legacy objects without a hash are hashed once and backfilled.
     /// Corrupt objects are quarantined and reported as a miss by callers.
     pub fn verify(&self, key: &CacheKey) -> io::Result<VerifyOutcome> {
-        Ok(self.verify_inner(key)?.0)
+        Ok(self.verify_inner(key, None)?.0)
     }
 
-    /// Like `verify`, but returns the already-open verified file so the
-    /// caller serves exactly the bytes that were hashed.
-    pub fn verify_and_open(&self, key: &CacheKey) -> io::Result<(VerifyOutcome, Option<File>)> {
-        self.verify_inner(key)
+    /// Like `verify`, but returns the already-open verified file plus
+    /// the per-key read guard, so the caller serves exactly the bytes
+    /// that were hashed and no commit can overwrite them mid-serve.
+    pub fn verify_and_open(
+        &self,
+        key: &CacheKey,
+    ) -> io::Result<(VerifyOutcome, Option<(File, KeyReadGuard)>)> {
+        self.verify_inner(key, None)
     }
 
-    fn verify_inner(&self, key: &CacheKey) -> io::Result<(VerifyOutcome, Option<File>)> {
-        let Some(mut meta) = self.read_meta(key)? else {
-            return Ok((
+    /// Serve-ready check for one range of a partial object.
+    pub fn verify_range(
+        &self,
+        key: &CacheKey,
+        range: ByteRange,
+    ) -> io::Result<(VerifyOutcome, Option<(File, KeyReadGuard)>)> {
+        self.verify_inner(key, Some(range))
+    }
+
+    fn verify_inner(
+        &self,
+        key: &CacheKey,
+        range: Option<ByteRange>,
+    ) -> io::Result<(VerifyOutcome, Option<(File, KeyReadGuard)>)> {
+        // A generation change discovered after hashing retries against
+        // the new object instead of writing metadata or quarantining
+        // based on the stale snapshot.
+        for _ in 0..3 {
+            match self.verify_once(key, range)? {
+                VerifyStep::Done(result) => return Ok(result),
+                VerifyStep::Retry => continue,
+            }
+        }
+        Ok((
+            VerifyOutcome {
+                status: VerifyStatus::Missing,
+                meta: None,
+            },
+            None,
+        ))
+    }
+
+    fn verify_once(&self, key: &CacheKey, range: Option<ByteRange>) -> io::Result<VerifyStep> {
+        let read_guard = self.read_guard(key);
+        let Some(meta) = self.read_meta(key)? else {
+            return Ok(VerifyStep::Done((
                 VerifyOutcome {
                     status: VerifyStatus::Missing,
                     meta: None,
                 },
                 None,
-            ));
+            )));
         };
         if !meta.complete {
-            return self.verify_partial(key, meta, None);
+            return self.verify_partial(key, meta, range, read_guard);
         }
         let data_path = self.data_path(key);
         let mut file = match File::open(&data_path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((
+                return Ok(VerifyStep::Done((
                     VerifyOutcome {
                         status: VerifyStatus::Missing,
                         meta: Some(meta),
                     },
                     None,
-                ));
+                )));
             }
             Err(error) => return Err(error),
         };
-        let actual_length = file.metadata()?.len();
-        if actual_length != meta.length {
+        if file.metadata()?.len() != meta.length {
             drop(file);
-            self.quarantine(key)?;
-            return Ok((
-                VerifyOutcome {
-                    status: VerifyStatus::CorruptRemoved,
-                    meta: Some(meta),
-                },
-                None,
-            ));
+            drop(read_guard);
+            return self.quarantine_if_unchanged(key, &meta);
         }
         let digest = hash_reader(&mut file)?;
         file.seek(SeekFrom::Start(0))?;
-        match &meta.sha256 {
-            Some(expected) if expected.eq_ignore_ascii_case(&digest) => {
-                meta.verified_at = Some(now());
-                self.write_meta(&meta)?;
-                Ok((
-                    VerifyOutcome {
-                        status: VerifyStatus::Verified,
-                        meta: Some(meta),
-                    },
-                    Some(file),
-                ))
-            }
-            Some(_) => {
+        if let Some(expected) = &meta.sha256 {
+            if !expected.eq_ignore_ascii_case(&digest) {
                 drop(file);
-                self.quarantine(key)?;
-                Ok((
+                drop(read_guard);
+                return self.quarantine_if_unchanged(key, &meta);
+            }
+        }
+        // Metadata write under the mutation lock, only if the stored
+        // generation is still the one that was hashed.
+        let mut updated = meta.clone();
+        if updated.sha256.is_none() {
+            updated.sha256 = Some(digest);
+        }
+        updated.verified_at = Some(now());
+        {
+            let _guard = self.lock();
+            match self.read_meta_locked(key)? {
+                Some(fresh) if same_generation(&fresh, &meta) => {
+                    // Preserve fields a concurrent touch/pin may have set.
+                    updated.pinned = fresh.pinned;
+                    updated.last_accessed_at = fresh.last_accessed_at;
+                    updated.fresh_until = fresh.fresh_until;
+                    updated.revalidated_at = fresh.revalidated_at;
+                    self.write_meta(&updated)?;
+                }
+                Some(_) => return Ok(VerifyStep::Retry),
+                None => {
+                    return Ok(VerifyStep::Done((
+                        VerifyOutcome {
+                            status: VerifyStatus::Missing,
+                            meta: None,
+                        },
+                        None,
+                    )))
+                }
+            }
+        }
+        let status = if meta.sha256.is_none() {
+            VerifyStatus::LegacyBackfilled
+        } else {
+            VerifyStatus::Verified
+        };
+        Ok(VerifyStep::Done((
+            VerifyOutcome {
+                status,
+                meta: Some(updated),
+            },
+            Some((file, read_guard)),
+        )))
+    }
+
+    /// Quarantine only if the object on disk is still the generation
+    /// that failed verification; a newer commit is retried instead.
+    fn quarantine_if_unchanged(
+        &self,
+        key: &CacheKey,
+        expected: &ObjectMeta,
+    ) -> io::Result<VerifyStep> {
+        let _write = self.write_guard(key);
+        let _guard = self.lock();
+        match self.read_meta_locked(key)? {
+            Some(fresh) if same_generation(&fresh, expected) => {
+                self.quarantine_locked(key)?;
+                Ok(VerifyStep::Done((
                     VerifyOutcome {
                         status: VerifyStatus::CorruptRemoved,
-                        meta: Some(meta),
+                        meta: Some(fresh),
                     },
                     None,
-                ))
+                )))
             }
-            None => {
-                meta.sha256 = Some(digest);
-                meta.verified_at = Some(now());
-                self.write_meta(&meta)?;
-                Ok((
-                    VerifyOutcome {
-                        status: VerifyStatus::LegacyBackfilled,
-                        meta: Some(meta),
-                    },
-                    Some(file),
-                ))
-            }
+            Some(_) => Ok(VerifyStep::Retry),
+            None => Ok(VerifyStep::Done((
+                VerifyOutcome {
+                    status: VerifyStatus::Missing,
+                    meta: None,
+                },
+                None,
+            ))),
         }
     }
 
@@ -356,51 +628,38 @@ impl Store {
     /// intervals overlapping it are checked and the open file is returned
     /// when the range is fully covered by verified bytes. Corrupt
     /// intervals are dropped from coverage (never served) so the caller
-    /// refetches exactly those bytes.
+    /// refetches exactly those bytes. The read guard is held across
+    /// hashing and returned for the serve, so a chunk commit cannot
+    /// overwrite the sparse file underneath either.
     fn verify_partial(
         &self,
         key: &CacheKey,
-        mut meta: ObjectMeta,
+        meta: ObjectMeta,
         range: Option<ByteRange>,
-    ) -> io::Result<(VerifyOutcome, Option<File>)> {
-        let _guard = self.lock();
-        // Re-read under the lock: a concurrent chunk commit may have
-        // updated coverage since the caller peeked.
-        if let Some(fresh) = self.read_meta(key)? {
-            meta = fresh;
-        }
-        if meta.complete {
-            drop(_guard);
-            return self.verify_inner(key);
-        }
+        read_guard: KeyReadGuard,
+    ) -> io::Result<VerifyStep> {
         let data_path = self.data_path(key);
         let mut file = match File::open(&data_path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((
+                return Ok(VerifyStep::Done((
                     VerifyOutcome {
                         status: VerifyStatus::Missing,
                         meta: Some(meta),
                     },
                     None,
-                ));
+                )));
             }
             Err(error) => return Err(error),
         };
         if file.metadata()?.len() != meta.length {
             drop(file);
-            self.quarantine(key)?;
-            return Ok((
-                VerifyOutcome {
-                    status: VerifyStatus::CorruptRemoved,
-                    meta: Some(meta),
-                },
-                None,
-            ));
+            drop(read_guard);
+            return self.quarantine_if_unchanged(key, &meta);
         }
         let mut corrupt = false;
         let mut kept = Vec::new();
-        for interval in meta.intervals.drain(..) {
+        for interval in &meta.intervals {
             let overlaps = match range {
                 None => true,
                 Some(r) => interval.start <= r.end_inclusive && r.start <= interval.end_inclusive,
@@ -412,59 +671,53 @@ impl Store {
                     continue;
                 }
             }
-            kept.push(interval);
+            kept.push(interval.clone());
         }
-        meta.intervals = kept;
-        if corrupt {
-            self.write_meta(&meta)?;
+        let covered = range.is_some_and(|r| interval_covers(&kept, r));
+        let mut updated = meta.clone();
+        updated.intervals = kept;
+        if corrupt || covered {
+            if covered {
+                updated.verified_at = Some(now());
+            }
+            let _guard = self.lock();
+            match self.read_meta_locked(key)? {
+                // Intervals/generation must be unchanged before the
+                // corrupt-drop or verified stamp is written.
+                Some(fresh)
+                    if same_generation(&fresh, &meta) && fresh.intervals == meta.intervals =>
+                {
+                    updated.pinned = fresh.pinned;
+                    updated.last_accessed_at = fresh.last_accessed_at;
+                    updated.fresh_until = fresh.fresh_until;
+                    updated.revalidated_at = fresh.revalidated_at;
+                    self.write_meta(&updated)?;
+                }
+                Some(_) => return Ok(VerifyStep::Retry),
+                None => {
+                    return Ok(VerifyStep::Done((
+                        VerifyOutcome {
+                            status: VerifyStatus::Missing,
+                            meta: None,
+                        },
+                        None,
+                    )))
+                }
+            }
         }
-        let covered = range.is_some_and(|r| interval_covers(&meta.intervals, r));
         let status = if corrupt {
             VerifyStatus::CorruptRemoved
         } else {
             VerifyStatus::Verified
         };
-        if covered {
-            meta.verified_at = Some(now());
-            self.write_meta(&meta)?;
-            file.seek(SeekFrom::Start(0))?;
-            Ok((
-                VerifyOutcome {
-                    status,
-                    meta: Some(meta),
-                },
-                Some(file),
-            ))
-        } else {
-            Ok((
-                VerifyOutcome {
-                    status,
-                    meta: Some(meta),
-                },
-                None,
-            ))
-        }
-    }
-
-    /// Serve-ready check for one range of a partial object.
-    pub fn verify_range(
-        &self,
-        key: &CacheKey,
-        range: ByteRange,
-    ) -> io::Result<(VerifyOutcome, Option<File>)> {
-        let Some(meta) = self.read_meta(key)? else {
-            return Ok((
-                VerifyOutcome {
-                    status: VerifyStatus::Missing,
-                    meta: None,
-                },
-                None,
-            ));
-        };
-        if meta.complete {
-            return self.verify_inner(key);
-        }
-        self.verify_partial(key, meta, Some(range))
+        file.seek(SeekFrom::Start(0))?;
+        Ok(VerifyStep::Done((
+            VerifyOutcome {
+                status,
+                meta: Some(updated),
+            },
+            covered.then_some((file, read_guard)),
+        )))
     }
 
     /// Commit one downloaded 206 chunk (in `temp`) into the sparse
@@ -484,30 +737,46 @@ impl Store {
             return Ok(false);
         }
         let end = start + chunk_len - 1;
+        let _write = self.write_guard(&key);
         let _guard = self.lock();
-        let existing = self.read_meta(&key)?;
+        let existing = self.read_meta_locked(&key)?;
+        let generation_matches = |old: &ObjectMeta| {
+            old.length == total
+                && validators_match(
+                    old.etag.as_deref(),
+                    old.last_modified.as_deref(),
+                    template.etag.as_deref(),
+                    template.last_modified.as_deref(),
+                )
+        };
         let mut meta = match existing {
-            Some(old) if old.complete => {
+            Some(old) if old.complete && generation_matches(&old) => {
                 let _ = fs::remove_file(temp);
-                return Ok(old.length == total);
+                return Ok(true);
             }
-            Some(old)
-                if old.length == total
-                    && match (&old.etag, &template.etag) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => true,
-                    } =>
-            {
+            Some(mut old) if !old.complete && generation_matches(&old) => {
+                // Same generation: keep coverage and pin, refresh the
+                // freshness window from this response.
+                old.fresh_until = template.fresh_until;
+                old.host = template.host.clone();
+                old.path_and_query = template.path_and_query.clone();
+                old.content_type = template.content_type.clone();
                 old
             }
-            // Total length or ETag changed: old coverage describes a
-            // different object. Invalidate it and start fresh.
-            Some(_) => {
+            // Length changed, or a validator changed/went missing:
+            // old coverage describes a different generation. Mixing
+            // intervals across generations would assemble a file that
+            // never existed upstream, so invalidate and start fresh.
+            Some(old) => {
                 let _ = self.delete_locked(&key);
                 template.length = total;
                 template.complete = false;
                 template.intervals = Vec::new();
                 template.sha256 = None;
+                template.pinned = old.pinned;
+                if template.created_at == 0 {
+                    template.created_at = old.created_at;
+                }
                 template
             }
             None => {
@@ -528,7 +797,20 @@ impl Store {
             .open(&data_path)?;
         if file.metadata()?.len() != total {
             file.set_len(total)?;
+            // Coverage metadata no longer describes this file.
+            meta.intervals.clear();
         }
+        // Verify every old interval before merging or splitting it:
+        // a corrupt interval is dropped whole, never laundered into a
+        // merged interval with a freshly computed (matching) hash.
+        let mut verified_old = Vec::new();
+        for interval in meta.intervals.drain(..) {
+            let digest = hash_segment(&mut file, interval.start, interval.len())?;
+            if digest.eq_ignore_ascii_case(&interval.sha256) {
+                verified_old.push(interval);
+            }
+        }
+        meta.intervals = verified_old;
         // Subtract the new span from existing intervals; surviving
         // pieces get fresh hashes (their bytes are outside the span).
         let mut intervals: Vec<Interval> = Vec::new();
@@ -597,11 +879,23 @@ impl Store {
         }
         meta.last_accessed_at = timestamp;
         if coverage_bytes(&meta.intervals) >= total {
-            meta.complete = true;
-            meta.intervals = Vec::new();
-            file.seek(SeekFrom::Start(0))?;
-            meta.sha256 = Some(hash_reader(&mut file)?);
-            meta.verified_at = Some(timestamp);
+            // Completion re-verifies every interval, not just the
+            // chunk that closed the gap.
+            let mut all_verified = Vec::new();
+            for interval in meta.intervals.drain(..) {
+                let digest = hash_segment(&mut file, interval.start, interval.len())?;
+                if digest.eq_ignore_ascii_case(&interval.sha256) {
+                    all_verified.push(interval);
+                }
+            }
+            meta.intervals = all_verified;
+            if coverage_bytes(&meta.intervals) >= total {
+                meta.complete = true;
+                meta.intervals = Vec::new();
+                file.seek(SeekFrom::Start(0))?;
+                meta.sha256 = Some(hash_reader(&mut file)?);
+                meta.verified_at = Some(timestamp);
+            }
         }
         self.write_meta(&meta)?;
         Ok(true)
@@ -619,13 +913,25 @@ impl Store {
         if old == new {
             return Ok(true);
         }
+        // Both keys' write guards, in key order to avoid deadlock.
+        let (first, second) = if old.as_str() < new.as_str() {
+            (old, new)
+        } else {
+            (new, old)
+        };
+        let _write_first = self.write_guard(first);
+        let _write_second = self.write_guard(second);
         let _guard = self.lock();
-        if self.meta_path(new).exists() {
+        if self.meta_path(new).exists() || self.data_path(new).exists() {
             return Ok(false);
         }
-        let Some(mut meta) = self.read_meta(old)? else {
+        let Some(mut meta) = self.read_meta_locked(old)? else {
             return Ok(false);
         };
+        if !self.data_path(old).exists() {
+            self.quarantine_locked(old)?;
+            return Ok(false);
+        }
         fs::create_dir_all(self.object_dir(new))?;
         fs::rename(self.data_path(old), self.data_path(new))?;
         let _ = fs::remove_file(self.meta_path(old));
@@ -653,8 +959,70 @@ impl Store {
     }
 
     pub fn delete(&self, key: &CacheKey) -> io::Result<bool> {
+        let _write = self.write_guard(key);
         let _guard = self.lock();
         self.delete_locked(key)
+    }
+
+    /// Delete only if the object is still unpinned when the lock is
+    /// taken; returns the bytes actually removed, re-read under the
+    /// lock (a pin or a larger replacement may have landed since the
+    /// caller listed it). `None` means nothing was removed.
+    pub fn delete_if_unpinned(&self, key: &CacheKey) -> io::Result<Option<u64>> {
+        let _write = self.write_guard(key);
+        let _guard = self.lock();
+        let Some(meta) = self.read_meta_locked(key)? else {
+            return Ok(None);
+        };
+        if meta.pinned {
+            return Ok(None);
+        }
+        let bytes = meta.stored_bytes();
+        Ok(self.delete_locked(key)?.then_some(bytes))
+    }
+
+    /// Nightly-refresh removal: delete only if still unpinned and
+    /// still the generation that was revalidated upstream.
+    pub fn delete_if_generation(&self, key: &CacheKey, expected: &ObjectMeta) -> io::Result<bool> {
+        let _write = self.write_guard(key);
+        let _guard = self.lock();
+        let Some(meta) = self.read_meta_locked(key)? else {
+            return Ok(false);
+        };
+        if meta.pinned || !same_generation(&meta, expected) {
+            return Ok(false);
+        }
+        self.delete_locked(key)
+    }
+
+    /// Record a successful revalidation: update validators and the
+    /// freshness window, only for the generation that was checked and
+    /// never for a pinned object. Returns false when skipped.
+    pub fn mark_revalidated(
+        &self,
+        key: &CacheKey,
+        expected: &ObjectMeta,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        fresh_until: Option<u64>,
+    ) -> io::Result<bool> {
+        let _guard = self.lock();
+        let Some(mut meta) = self.read_meta_locked(key)? else {
+            return Ok(false);
+        };
+        if meta.pinned || !same_generation(&meta, expected) {
+            return Ok(false);
+        }
+        if etag.is_some() {
+            meta.etag = etag;
+        }
+        if last_modified.is_some() {
+            meta.last_modified = last_modified;
+        }
+        meta.fresh_until = fresh_until;
+        meta.revalidated_at = Some(now());
+        self.write_meta(&meta)?;
+        Ok(true)
     }
 
     fn delete_locked(&self, key: &CacheKey) -> io::Result<bool> {
@@ -672,7 +1040,7 @@ impl Store {
         Ok(existed)
     }
 
-    fn quarantine(&self, key: &CacheKey) -> io::Result<()> {
+    fn quarantine_locked(&self, key: &CacheKey) -> io::Result<()> {
         let dir = self.root.join("quarantine");
         fs::create_dir_all(&dir)?;
         let stamp = now();
@@ -690,7 +1058,7 @@ impl Store {
 
     pub fn set_pinned(&self, key: &CacheKey, pinned: bool) -> io::Result<Option<ObjectMeta>> {
         let _guard = self.lock();
-        let Some(mut meta) = self.read_meta(key)? else {
+        let Some(mut meta) = self.read_meta_locked(key)? else {
             return Ok(None);
         };
         meta.pinned = pinned;
@@ -701,12 +1069,24 @@ impl Store {
     pub fn clear(&self, keep_pinned: bool) -> io::Result<RemovalOutcome> {
         let mut outcome = RemovalOutcome::default();
         for meta in self.list()? {
-            if keep_pinned && meta.pinned {
-                continue;
-            }
-            if self.delete(&CacheKey(meta.key.clone()))? {
+            let key = CacheKey(meta.key.clone());
+            // Pinned/size are rechecked under the lock at delete time.
+            let removed = if keep_pinned {
+                self.delete_if_unpinned(&key)?
+            } else {
+                let _write = self.write_guard(&key);
+                let _guard = self.lock();
+                match self.read_meta_locked(&key)? {
+                    Some(fresh) => {
+                        let bytes = fresh.stored_bytes();
+                        self.delete_locked(&key)?.then_some(bytes)
+                    }
+                    None => None,
+                }
+            };
+            if let Some(bytes) = removed {
                 outcome.objects += 1;
-                outcome.bytes += meta.stored_bytes();
+                outcome.bytes += bytes;
             }
         }
         Ok(outcome)
@@ -733,7 +1113,7 @@ impl Store {
 
     pub fn touch(&self, key: &CacheKey) -> io::Result<()> {
         let _guard = self.lock();
-        if let Some(mut meta) = self.read_meta(key)? {
+        if let Some(mut meta) = self.read_meta_locked(key)? {
             meta.last_accessed_at = now();
             self.write_meta(&meta)?;
         }
@@ -741,14 +1121,7 @@ impl Store {
     }
 
     pub fn commit_temp(&self, temp: &Path, mut meta: ObjectMeta) -> io::Result<PathBuf> {
-        let _guard = self.lock();
         let key = CacheKey(meta.key.clone());
-        if let Ok(Some(old)) = self.read_meta(&key) {
-            meta.pinned = old.pinned;
-            if meta.created_at == 0 {
-                meta.created_at = old.created_at;
-            }
-        }
         meta.complete = true;
         meta.intervals = Vec::new();
         let actual = fs::metadata(temp)?.len();
@@ -766,11 +1139,20 @@ impl Store {
         // cache object. Later HITs re-verify against this digest.
         meta.sha256 = Some(hash_file(temp)?);
         meta.verified_at = Some(now());
+        // Write guard first: an in-progress verified serve of the old
+        // generation finishes before the object is replaced.
+        let _write = self.write_guard(&key);
+        let _guard = self.lock();
+        if let Some(old) = self.read_meta_locked(&key)? {
+            meta.pinned = old.pinned;
+            if meta.created_at == 0 {
+                meta.created_at = old.created_at;
+            }
+        }
         fs::create_dir_all(self.object_dir(&key))?;
         let data_path = self.data_path(&key);
-        if data_path.exists() {
-            fs::remove_file(&data_path)?;
-        }
+        // Atomic replace: no window with metadata pointing at a
+        // missing data file.
         fs::rename(temp, &data_path)?;
         let timestamp = now();
         if meta.created_at == 0 {
@@ -802,23 +1184,66 @@ impl Store {
     }
 
     pub fn list(&self) -> io::Result<Vec<ObjectMeta>> {
+        // Held across the scan so the orphan sweep cannot race a
+        // commit's data-then-metadata window.
+        let _guard = self.lock();
         let mut objects = Vec::new();
         let root = self.root.join("objects");
-        if !root.exists() {
-            return Ok(objects);
-        }
-        for shard in fs::read_dir(root)? {
-            let shard = shard?;
-            if !shard.file_type()?.is_dir() {
+        let shards = match fs::read_dir(&root) {
+            Ok(shards) => shards,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(objects),
+            Err(error) => return Err(error),
+        };
+        for shard in shards {
+            let shard = match shard {
+                Ok(shard) => shard,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if !shard.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
-            for entry in fs::read_dir(shard.path())? {
-                let entry = entry?;
-                if entry.path().extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&fs::read(entry.path())?)
-                    {
+            let entries = match fs::read_dir(shard.path()) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let mut stems: Vec<String> = Vec::new();
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let path = entry.path();
+                let extension = path.extension().and_then(|s| s.to_str());
+                if !matches!(extension, Some("json") | Some("bin")) {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if !stems.iter().any(|s| s == stem) {
+                        stems.push(stem.to_owned());
+                    }
+                }
+            }
+            for stem in stems {
+                let Some(key) = CacheKey::parse(&stem) else {
+                    continue;
+                };
+                if key.as_str()[..2] != *shard.file_name().to_string_lossy() {
+                    continue;
+                }
+                let has_meta = self.meta_path(&key).exists();
+                let has_data = self.data_path(&key).exists();
+                if has_meta && has_data {
+                    // Validates; corrupt metadata quarantines the pair.
+                    if let Some(meta) = self.read_meta_locked(&key)? {
                         objects.push(meta);
                     }
+                } else if has_meta || has_data {
+                    // Orphan half of a pair: quarantine it so it stops
+                    // counting as (or shadowing) a cache object.
+                    self.quarantine_locked(&key)?;
                 }
             }
         }
@@ -882,10 +1307,12 @@ impl Store {
             if meta.pinned {
                 continue;
             }
-            if self.delete(&CacheKey(meta.key.clone()))? {
-                usage = usage.saturating_sub(meta.stored_bytes());
+            // Pin and size rechecked under the lock: an object pinned
+            // or replaced since the listing is not pruned on stale data.
+            if let Some(bytes) = self.delete_if_unpinned(&CacheKey(meta.key.clone()))? {
+                usage = usage.saturating_sub(bytes);
                 outcome.objects += 1;
-                outcome.bytes += meta.stored_bytes();
+                outcome.bytes += bytes;
             }
         }
         Ok(outcome)
@@ -977,6 +1404,8 @@ mod tests {
                         verified_at: None,
                         complete: true,
                         intervals: Vec::new(),
+                        fresh_until: None,
+                        revalidated_at: None,
                     },
                 )
                 .unwrap();
@@ -1014,6 +1443,8 @@ mod tests {
                     verified_at: None,
                     complete: true,
                     intervals: Vec::new(),
+                    fresh_until: None,
+                    revalidated_at: None,
                 },
             )
             .unwrap();
@@ -1039,8 +1470,8 @@ mod tests {
             host: "dl.delivery.mp.microsoft.com".to_owned(),
             path_and_query: "/filestreamingservice/files/abc".to_owned(),
             length: 0,
-            etag: None,
-            last_modified: None,
+            etag: Some("\"gen1\"".to_owned()),
+            last_modified: Some("Wed, 01 Jan 2027 00:00:00 GMT".to_owned()),
             content_type: None,
             created_at: 0,
             last_accessed_at: 0,
@@ -1049,6 +1480,8 @@ mod tests {
             verified_at: None,
             complete: false,
             intervals: Vec::new(),
+            fresh_until: None,
+            revalidated_at: None,
         }
     }
 
@@ -1126,7 +1559,8 @@ mod tests {
             )
             .unwrap();
         assert!(file.is_some());
-        // Corrupt one covered byte: interval dropped, never served.
+        drop(file); // release the read guard before mutating
+                    // Corrupt one covered byte: interval dropped, never served.
         let path = store.data_path(&key);
         let mut bytes = fs::read(&path).unwrap();
         bytes[3] = b'X';
@@ -1214,6 +1648,8 @@ mod tests {
                     verified_at: None,
                     complete: true,
                     intervals: Vec::new(),
+                    fresh_until: None,
+                    revalidated_at: None,
                 },
             )
             .unwrap();
@@ -1234,6 +1670,126 @@ mod tests {
         assert_eq!(store.clear(true).unwrap().objects, 0);
         assert_eq!(store.clear(false).unwrap().objects, 1);
         assert!(!store.delete(&key).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn commit_chunk_drops_corrupt_old_interval_before_merge() {
+        let root = temp_dir("chunk-corrupt-old");
+        let store = Store::new(root.clone());
+        let key = CacheKey::new("microsoft", "dl.delivery.mp.microsoft.com", "/h", None);
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"0123456789").unwrap();
+        assert!(store
+            .commit_chunk(&temp, chunk_template(&key), 20, 0)
+            .unwrap());
+        // Corrupt the stored interval, then commit the adjacent chunk:
+        // the corrupt interval must be dropped, not merged/laundered.
+        let path = store.data_path(&key);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[3] = b'X';
+        fs::write(&path, bytes).unwrap();
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"abcdefghij").unwrap();
+        assert!(store
+            .commit_chunk(&temp, chunk_template(&key), 20, 10)
+            .unwrap());
+        let meta = store.peek_meta(&key).unwrap().unwrap();
+        assert!(!meta.complete);
+        assert_eq!(meta.stored_bytes(), 10);
+        assert_eq!(meta.intervals[0].start, 10);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn validator_change_or_loss_invalidates_partial_reuse() {
+        let root = temp_dir("validators");
+        let store = Store::new(root.clone());
+        let key = CacheKey::new("microsoft", "dl.delivery.mp.microsoft.com", "/v", None);
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"0123456789").unwrap();
+        assert!(store
+            .commit_chunk(&temp, chunk_template(&key), 20, 0)
+            .unwrap());
+        // Last-Modified changed: old coverage is a different generation.
+        let mut changed = chunk_template(&key);
+        changed.last_modified = Some("Thu, 02 Jan 2027 00:00:00 GMT".to_owned());
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"abcdefghij").unwrap();
+        assert!(store.commit_chunk(&temp, changed, 20, 10).unwrap());
+        let meta = store.peek_meta(&key).unwrap().unwrap();
+        assert_eq!(meta.stored_bytes(), 10);
+        assert_eq!(meta.intervals[0].start, 10);
+        // ETag went missing: also invalidates.
+        let mut missing = chunk_template(&key);
+        missing.etag = None;
+        missing.last_modified = Some("Thu, 02 Jan 2027 00:00:00 GMT".to_owned());
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"0123456789").unwrap();
+        assert!(store.commit_chunk(&temp, missing, 20, 0).unwrap());
+        let meta = store.peek_meta(&key).unwrap().unwrap();
+        assert_eq!(meta.stored_bytes(), 10);
+        assert_eq!(meta.intervals[0].start, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_metadata_and_orphans_are_quarantined() {
+        let root = temp_dir("corrupt-meta");
+        let store = Store::new(root.clone());
+        let key = CacheKey::new("microsoft", "example.com", "/x.cab", None);
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"data").unwrap();
+        let mut template = chunk_template(&key);
+        template.length = 4;
+        template.complete = true;
+        store.commit_temp(&temp, template).unwrap();
+        fs::write(store.meta_path(&key), b"{not json").unwrap();
+        // Peek reports a miss (upstream fallback) and quarantines pair.
+        assert!(store.peek_meta(&key).unwrap().is_none());
+        assert!(!store.data_path(&key).exists());
+        assert!(root.join("quarantine").exists());
+        // Orphan data file with no metadata is swept by list().
+        let orphan = CacheKey::new("microsoft", "example.com", "/orphan.cab", None);
+        fs::create_dir_all(store.object_dir(&orphan)).unwrap();
+        fs::write(store.data_path(&orphan), b"orphan").unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(!store.data_path(&orphan).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_recheck_and_revalidation_guards() {
+        let root = temp_dir("pinned-recheck");
+        let store = Store::new(root.clone());
+        let key = CacheKey::new("microsoft", "example.com", "/p.cab", None);
+        let temp = store.temp_path(&key).unwrap();
+        fs::write(&temp, b"data").unwrap();
+        let mut template = chunk_template(&key);
+        template.length = 4;
+        template.complete = true;
+        template.pinned = true;
+        store.commit_temp(&temp, template).unwrap();
+        let meta = store.peek_meta(&key).unwrap().unwrap();
+        // Pinned: prune/clear path and nightly refresh must not touch it.
+        assert_eq!(store.delete_if_unpinned(&key).unwrap(), None);
+        assert!(!store.delete_if_generation(&key, &meta).unwrap());
+        assert!(!store
+            .mark_revalidated(&key, &meta, Some("\"new\"".to_owned()), None, Some(123))
+            .unwrap());
+        assert_eq!(store.prune_to_quota(0).unwrap(), 0);
+        assert_eq!(store.clear(true).unwrap().objects, 0);
+        // Unpinned but generation changed since the check: no delete.
+        store.set_pinned(&key, false).unwrap();
+        let mut stale = meta.clone();
+        stale.etag = Some("\"other\"".to_owned());
+        assert!(!store.delete_if_generation(&key, &stale).unwrap());
+        assert!(store
+            .mark_revalidated(&key, &meta, Some("\"gen1\"".to_owned()), None, Some(999))
+            .unwrap());
+        assert_eq!(
+            store.peek_meta(&key).unwrap().unwrap().fresh_until,
+            Some(999)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

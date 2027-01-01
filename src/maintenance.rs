@@ -106,6 +106,225 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Whether an upstream response may be stored, and until when a HIT
+/// may serve it without revalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    NoStore,
+    Store { fresh_until: u64 },
+}
+
+pub const MUTABLE_METADATA_TTL_SECONDS: u64 = 300;
+pub const DEFAULT_FRESH_SECONDS: u64 = 7 * 86_400;
+const MAX_FRESH_SECONDS: u64 = 30 * 86_400;
+
+/// Mutable metadata (XML/JSON/text manifests) changes in place at the
+/// same URL, unlike versioned payload files. It gets a short TTL so a
+/// stale copy is revalidated within minutes, not served for days.
+pub fn is_mutable_metadata(path_and_query: &str, content_type: Option<&str>) -> bool {
+    let path = path_and_query.split('?').next().unwrap_or("");
+    let extension = path
+        .rsplit('.')
+        .next()
+        .filter(|_| path.contains('.'))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        extension.as_str(),
+        "xml" | "json" | "txt" | "ini" | "manifest" | "html" | "htm" | "yaml" | "yml"
+    ) {
+        return true;
+    }
+    content_type.is_some_and(|ct| {
+        let ct = ct.to_ascii_lowercase();
+        ct.contains("xml") || ct.contains("json") || ct.contains("text/html")
+    })
+}
+
+/// Honor upstream freshness headers: `Cache-Control: no-store`,
+/// `private` or `no-cache`, a `Set-Cookie`, or a `Vary` the cache key
+/// does not capture all mean do not store. Otherwise `max-age` /
+/// `s-maxage` / `Expires` bound the freshness window, mutable
+/// metadata is capped short, and immutable payloads default to a
+/// week (nightly revalidation normally extends them first).
+pub fn freshness(
+    headers: &std::collections::HashMap<String, String>,
+    path_and_query: &str,
+    content_type: Option<&str>,
+    at: u64,
+) -> Freshness {
+    if headers.contains_key("set-cookie") {
+        return Freshness::NoStore;
+    }
+    if let Some(vary) = headers.get("vary") {
+        let captured = vary
+            .split(',')
+            .all(|v| v.trim().eq_ignore_ascii_case("accept-encoding"));
+        if !captured {
+            return Freshness::NoStore;
+        }
+    }
+    let mut max_age: Option<u64> = None;
+    let mut shared_max_age: Option<u64> = None;
+    if let Some(control) = headers.get("cache-control") {
+        for directive in control.split(',') {
+            let directive = directive.trim();
+            let (name, value) = match directive.split_once('=') {
+                Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('"'))),
+                None => (directive, None),
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "no-store" | "private" | "no-cache" => return Freshness::NoStore,
+                "max-age" => max_age = value.and_then(|v| v.parse().ok()),
+                "s-maxage" => shared_max_age = value.and_then(|v| v.parse().ok()),
+                _ => {}
+            }
+        }
+    }
+    let mutable = is_mutable_metadata(path_and_query, content_type);
+    let mut until = match shared_max_age.or(max_age) {
+        Some(0) => return Freshness::NoStore,
+        Some(age) => at.saturating_add(age.min(MAX_FRESH_SECONDS)),
+        None => match headers.get("expires").and_then(|v| parse_http_date(v)) {
+            Some(expires) if expires <= at => return Freshness::NoStore,
+            Some(expires) => expires.min(at.saturating_add(MAX_FRESH_SECONDS)),
+            None if mutable => at.saturating_add(MUTABLE_METADATA_TTL_SECONDS),
+            None => at.saturating_add(DEFAULT_FRESH_SECONDS),
+        },
+    };
+    if mutable {
+        until = until.min(at.saturating_add(MUTABLE_METADATA_TTL_SECONDS));
+    }
+    Freshness::Store { fresh_until: until }
+}
+
+/// Parse an IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`) to Unix time.
+pub fn parse_http_date(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let _weekday = parts.next()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut time = parts.next()?.split(':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: i64 = time.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    u64::try_from(secs).ok()
+}
+
+/// Nightly revalidation candidates: pinned objects are never refreshed
+/// (or removed), signed/redacted paths cannot be reconstructed, and
+/// filtering happens before the limit so ineligible recent objects do
+/// not starve eligible ones. Complete objects first, then the ones
+/// revalidated longest ago, so the limit rotates through everything.
+pub fn refresh_candidates(
+    mut objects: Vec<crate::store::ObjectMeta>,
+    microsoft_hosts: &[String],
+    limit: usize,
+) -> Vec<crate::store::ObjectMeta> {
+    objects.retain(|meta| {
+        !meta.pinned
+            && !meta.path_and_query.contains("REDACTED")
+            && crate::allowlist::is_allowed(microsoft_hosts, &meta.host)
+    });
+    objects.sort_by_key(|meta| {
+        (
+            std::cmp::Reverse(meta.complete),
+            meta.revalidated_at.unwrap_or(meta.created_at),
+        )
+    });
+    objects.truncate(limit);
+    objects
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshDecision {
+    /// Non-200 (other than 404/410): validators are never updated
+    /// from an error/redirect response; keep the object as-is.
+    Ignore,
+    /// Gone, changed generation, or now uncacheable: remove it so the
+    /// next client refetches.
+    Remove,
+    /// Same generation on a 200: update validators/freshness.
+    Keep {
+        etag: Option<String>,
+        last_modified: Option<String>,
+        fresh_until: u64,
+    },
+}
+
+pub fn refresh_decision(
+    meta: &crate::store::ObjectMeta,
+    status: u16,
+    headers: &std::collections::HashMap<String, String>,
+    at: u64,
+) -> RefreshDecision {
+    if status == 404 || status == 410 {
+        return RefreshDecision::Remove;
+    }
+    if status != 200 {
+        return RefreshDecision::Ignore;
+    }
+    let fresh_until = match freshness(
+        headers,
+        &meta.path_and_query,
+        headers
+            .get("content-type")
+            .map(String::as_str)
+            .or(meta.content_type.as_deref()),
+        at,
+    ) {
+        Freshness::NoStore => return RefreshDecision::Remove,
+        Freshness::Store { fresh_until } => fresh_until,
+    };
+    if let Some(length) = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if length != meta.length {
+            return RefreshDecision::Remove;
+        }
+    }
+    // A stored validator that changed or disappeared upstream means a
+    // new generation. A validator the stored object lacks may be
+    // filled in from this 200.
+    for (stored, upstream) in [
+        (&meta.etag, headers.get("etag")),
+        (&meta.last_modified, headers.get("last-modified")),
+    ] {
+        if let Some(stored) = stored {
+            match upstream {
+                Some(upstream) if upstream.trim() == stored.trim() => {}
+                _ => return RefreshDecision::Remove,
+            }
+        }
+    }
+    RefreshDecision::Keep {
+        etag: headers.get("etag").cloned(),
+        last_modified: headers.get("last-modified").cloned(),
+        fresh_until,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +359,146 @@ mod tests {
             next_run_label(&clock("2026-02-28", 23, 0), (3, 0)),
             "2026-03-01 03:00"
         );
+    }
+    fn headers(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn meta(host: &str, pinned: bool, revalidated_at: Option<u64>) -> crate::store::ObjectMeta {
+        crate::store::ObjectMeta {
+            key: "a".repeat(64),
+            service: "microsoft".to_owned(),
+            host: host.to_owned(),
+            path_and_query: "/file.cab".to_owned(),
+            length: 10,
+            etag: Some("\"gen1\"".to_owned()),
+            last_modified: None,
+            content_type: None,
+            created_at: 100,
+            last_accessed_at: 100,
+            pinned,
+            sha256: None,
+            verified_at: None,
+            complete: true,
+            intervals: Vec::new(),
+            fresh_until: None,
+            revalidated_at,
+        }
+    }
+
+    #[test]
+    fn freshness_honors_no_store_private_cookie_and_mutable_ttl() {
+        let at = 1_000_000;
+        for control in ["no-store", "private", "no-cache", "max-age=0"] {
+            assert_eq!(
+                freshness(&headers(&[("cache-control", control)]), "/f.cab", None, at),
+                Freshness::NoStore,
+                "{control}"
+            );
+        }
+        assert_eq!(
+            freshness(&headers(&[("set-cookie", "a=b")]), "/f.cab", None, at),
+            Freshness::NoStore
+        );
+        assert_eq!(
+            freshness(&headers(&[("vary", "User-Agent")]), "/f.cab", None, at),
+            Freshness::NoStore
+        );
+        assert_eq!(
+            freshness(
+                &headers(&[("cache-control", "public, max-age=3600")]),
+                "/f.cab",
+                None,
+                at
+            ),
+            Freshness::Store {
+                fresh_until: at + 3600
+            }
+        );
+        // Mutable metadata is capped short even with a long max-age.
+        assert_eq!(
+            freshness(
+                &headers(&[("cache-control", "max-age=86400")]),
+                "/meta.xml",
+                None,
+                at
+            ),
+            Freshness::Store {
+                fresh_until: at + MUTABLE_METADATA_TTL_SECONDS
+            }
+        );
+        assert_eq!(
+            freshness(&headers(&[]), "/meta.json", None, at),
+            Freshness::Store {
+                fresh_until: at + MUTABLE_METADATA_TTL_SECONDS
+            }
+        );
+        assert_eq!(
+            parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+    }
+
+    #[test]
+    fn refresh_filters_before_limit_and_never_pinned() {
+        let hosts = vec!["*.microsoft.com".to_owned()];
+        let mut pinned = meta("dl.microsoft.com", true, Some(1));
+        pinned.key = "b".repeat(64);
+        let mut redacted = meta("dl.microsoft.com", false, Some(2));
+        redacted.key = "c".repeat(64);
+        redacted.path_and_query = "/f?P4=REDACTED".to_owned();
+        let mut eligible = meta("dl.microsoft.com", false, Some(3));
+        eligible.key = "d".repeat(64);
+        let candidates = refresh_candidates(vec![pinned, redacted, eligible], &hosts, 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key, "d".repeat(64));
+    }
+
+    #[test]
+    fn refresh_decision_only_updates_validators_on_200() {
+        let at = 1_000_000;
+        let object = meta("dl.microsoft.com", false, None);
+        // Error responses never update validators or remove.
+        assert_eq!(
+            refresh_decision(&object, 500, &headers(&[("etag", "\"gen2\"")]), at),
+            RefreshDecision::Ignore
+        );
+        assert_eq!(
+            refresh_decision(&object, 404, &headers(&[]), at),
+            RefreshDecision::Remove
+        );
+        // Changed or missing stored validator on 200: stale.
+        assert_eq!(
+            refresh_decision(&object, 200, &headers(&[("etag", "\"gen2\"")]), at),
+            RefreshDecision::Remove
+        );
+        assert_eq!(
+            refresh_decision(&object, 200, &headers(&[]), at),
+            RefreshDecision::Remove
+        );
+        // Same ETag, Last-Modified filled in from the 200.
+        match refresh_decision(
+            &object,
+            200,
+            &headers(&[
+                ("etag", "\"gen1\""),
+                ("last-modified", "Wed, 01 Jan 2027 00:00:00 GMT"),
+                ("content-length", "10"),
+            ]),
+            at,
+        ) {
+            RefreshDecision::Keep {
+                etag,
+                last_modified,
+                ..
+            } => {
+                assert_eq!(etag.as_deref(), Some("\"gen1\""));
+                assert!(last_modified.is_some());
+            }
+            other => panic!("expected Keep, got {other:?}"),
+        }
     }
 }

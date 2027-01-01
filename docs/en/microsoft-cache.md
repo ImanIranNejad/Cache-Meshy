@@ -30,6 +30,16 @@ Simultaneous requests for the same object/range are coalesced: one fill
 downloads upstream and followers wait, then read from cache. Distinct
 ranges download in parallel.
 
+Freshness headers are honored: responses with `Cache-Control:
+no-store`, `private` or `no-cache`, a `Set-Cookie`, or a `Vary` the
+cache key does not capture are never stored, and neither are responses
+to credentialed requests. `max-age`/`Expires` bound how long a HIT is
+served without revalidation; mutable metadata (XML/JSON/text) is
+capped at five minutes, and other payloads default to a week, with
+nightly revalidation normally extending them first. Partial coverage
+is only reused when both ETag and Last-Modified still identify the
+same generation; a changed or missing validator invalidates it.
+
 ## Integrity
 
 Objects live under `cache_dir/objects/<shard>/<key>.bin` with a `<key>.json`
@@ -39,7 +49,11 @@ metadata. Every HIT re-verifies SHA-256 before serving: the whole object for
 complete objects, the covering intervals for partial ones. A mismatch
 quarantines a complete object under `cache_dir/quarantine/` (or drops the
 corrupt intervals of a partial one) and refetches upstream, so corrupt
-bytes are never served. Partial objects count toward quota and disk
+bytes are never served. Chunk commits verify existing intervals before
+merging them, completion re-verifies all intervals, and verified bytes
+are served under a per-key read guard so a concurrent commit cannot
+overwrite them mid-response. Corrupt metadata quarantines the pair and
+falls back upstream; orphan halves are swept during listing. Partial objects count toward quota and disk
 usage by covered bytes; the inventory shows their coverage. Legacy objects without a digest are hashed and backfilled on first
 use. Windows also verifies signed update/driver packages itself.
 
