@@ -4,6 +4,17 @@ All notable changes to Cache-Meshy are documented here. Versions follow
 [Semantic Versioning](https://semver.org/): features bump the minor version,
 bug fixes bump the patch version.
 
+## 0.3.0
+
+### Added
+- Live speed meters at the top of the panel: current download speed from
+  the internet and current serving speed to client PCs, measured from
+  in-flight transfers (smoothed over a few seconds) with a small history
+  graph. The metrics API exposes `internet_download_bps`,
+  `client_serve_bps`, and `live_rate_window_seconds`.
+- Configurable panel auto-refresh interval: 1, 2, 5, 10, or 30 seconds
+  (default 5), remembered in the browser.
+
 ## 0.2.0
 
 ### Added

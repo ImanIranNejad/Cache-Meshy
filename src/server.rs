@@ -979,6 +979,8 @@ fn prefetch_url(state: &AppState, config: &Config, url: &str) -> io::Result<bool
         &path,
         Some(&key),
         config.background_downloads.max_bytes_per_second,
+        // Prefetch downloads from the internet but serves no client PC.
+        false,
     )?;
     Ok(stored)
 }
@@ -1451,6 +1453,7 @@ fn serve_software(
     }
     let sent = serve_file(
         stream,
+        &state.metrics,
         &file_path,
         version.size_bytes,
         request.header("range"),
@@ -1587,6 +1590,7 @@ fn handle_proxy(stream: &mut TcpStream, state: &AppState, request: &Request) -> 
         &path,
         caching_active.then_some(&key),
         0,
+        true,
     ) {
         Ok((status, sent, cached)) => {
             log(
@@ -1641,6 +1645,7 @@ fn try_serve_cached(
     };
     let sent = serve_open_file(
         stream,
+        &state.metrics,
         file,
         meta.length,
         request.header("range"),
@@ -1678,6 +1683,7 @@ fn parse_proxy_target(request: &Request) -> Result<(String, String), String> {
     Ok((normalize_host(host), path))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_upstream(
     client: &mut dyn Write,
     state: &AppState,
@@ -1686,6 +1692,7 @@ fn fetch_upstream(
     path: &str,
     cache_key: Option<&CacheKey>,
     max_bytes_per_second: u64,
+    serve_to_client: bool,
 ) -> io::Result<(u16, u64, bool)> {
     let config = state.config();
     let timeout = Duration::from_secs(config.upstream_timeout_seconds);
@@ -1783,6 +1790,13 @@ fn fetch_upstream(
     ));
     client.write_all(response_head.as_bytes())?;
 
+    // MISS fill and pass-through both download from the internet and serve
+    // the client at the same time; prefetch only downloads.
+    let live = LiveCounting {
+        metrics: &state.metrics,
+        count_internet: true,
+        count_client: serve_to_client,
+    };
     let copy_result = if request.method == "HEAD" {
         Ok(0)
     } else if chunked {
@@ -1791,6 +1805,7 @@ fn fetch_upstream(
             client,
             temp_file.as_mut(),
             max_bytes_per_second,
+            live,
         )
     } else if let Some(length) = content_length {
         copy_exact(
@@ -1799,6 +1814,7 @@ fn fetch_upstream(
             temp_file.as_mut(),
             length,
             max_bytes_per_second,
+            live,
         )
     } else {
         copy_to_eof(
@@ -1806,6 +1822,7 @@ fn fetch_upstream(
             client,
             temp_file.as_mut(),
             max_bytes_per_second,
+            live,
         )
     };
     let sent = match copy_result {
@@ -1884,12 +1901,36 @@ fn read_response_head(
     Ok((status, reason, headers))
 }
 
+/// Which live-speed counters a copy loop feeds, per chunk, while the
+/// transfer is still in flight.
+#[derive(Clone, Copy)]
+struct LiveCounting<'a> {
+    metrics: &'a Metrics,
+    count_internet: bool,
+    count_client: bool,
+}
+
+impl LiveCounting<'_> {
+    fn read_from_internet(&self, bytes: u64) {
+        if self.count_internet {
+            self.metrics.add_live_internet_bytes(bytes);
+        }
+    }
+
+    fn written_to_client(&self, bytes: u64) {
+        if self.count_client {
+            self.metrics.add_live_client_bytes(bytes);
+        }
+    }
+}
+
 fn copy_exact(
     reader: &mut impl Read,
     client: &mut dyn Write,
     mut temp: Option<&mut File>,
     mut remaining: u64,
     max_bytes_per_second: u64,
+    live: LiveCounting<'_>,
 ) -> io::Result<u64> {
     let started = std::time::Instant::now();
     let mut sent = 0;
@@ -1903,7 +1944,9 @@ fn copy_exact(
                 "upstream body ended early",
             ));
         }
+        live.read_from_internet(read as u64);
         client.write_all(&buffer[..read])?;
+        live.written_to_client(read as u64);
         if let Some(file) = temp.as_deref_mut() {
             file.write_all(&buffer[..read])?;
         }
@@ -1924,6 +1967,7 @@ fn copy_to_eof(
     client: &mut dyn Write,
     mut temp: Option<&mut File>,
     max_bytes_per_second: u64,
+    live: LiveCounting<'_>,
 ) -> io::Result<u64> {
     let started = std::time::Instant::now();
     let mut sent = 0;
@@ -1933,7 +1977,9 @@ fn copy_to_eof(
         if read == 0 {
             break;
         }
+        live.read_from_internet(read as u64);
         client.write_all(&buffer[..read])?;
+        live.written_to_client(read as u64);
         if let Some(file) = temp.as_deref_mut() {
             file.write_all(&buffer[..read])?;
         }
@@ -1953,6 +1999,7 @@ fn copy_chunked(
     client: &mut dyn Write,
     mut temp: Option<&mut File>,
     max_bytes_per_second: u64,
+    live: LiveCounting<'_>,
 ) -> io::Result<u64> {
     let mut sent = 0;
     loop {
@@ -1976,6 +2023,7 @@ fn copy_chunked(
             temp.as_deref_mut(),
             size,
             max_bytes_per_second,
+            live,
         )?;
         let mut crlf = [0_u8; 2];
         reader.read_exact(&mut crlf)?;
@@ -1983,8 +2031,10 @@ fn copy_chunked(
     Ok(sent)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_file(
     stream: &mut TcpStream,
+    metrics: &Metrics,
     path: &Path,
     total: u64,
     range_header: Option<&str>,
@@ -1994,6 +2044,7 @@ fn serve_file(
 ) -> io::Result<u64> {
     serve_open_file(
         stream,
+        metrics,
         File::open(path)?,
         total,
         range_header,
@@ -2003,8 +2054,10 @@ fn serve_file(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_open_file(
     stream: &mut TcpStream,
+    metrics: &Metrics,
     mut file: File,
     total: u64,
     range_header: Option<&str>,
@@ -2050,7 +2103,19 @@ fn serve_open_file(
     }
     use std::io::Seek;
     file.seek(io::SeekFrom::Start(start))?;
-    copy_exact(&mut file, stream, None, length, 0)
+    // Cache HIT / software download: serving a client, no internet traffic.
+    copy_exact(
+        &mut file,
+        stream,
+        None,
+        length,
+        0,
+        LiveCounting {
+            metrics,
+            count_internet: false,
+            count_client: true,
+        },
+    )
 }
 
 fn send_text(

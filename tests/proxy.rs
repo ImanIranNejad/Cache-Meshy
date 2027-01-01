@@ -138,6 +138,16 @@ released_at = "2026-01-01"
     assert!(panel.contains("Cache-Meshy"), "{panel}");
     assert!(panel.contains("/api/metrics"), "{panel}");
     assert!(panel.contains("dir=\"rtl\""), "{panel}");
+    // Live speed cards + configurable auto-refresh at the top of the panel.
+    assert!(panel.contains("speedInternet"), "{panel}");
+    assert!(panel.contains("speedClient"), "{panel}");
+    assert!(panel.contains("refreshInterval"), "{panel}");
+    for choice in ["1", "2", "5", "10", "30"] {
+        assert!(
+            panel.contains(&format!("<option value=\"{choice}\"")),
+            "{panel}"
+        );
+    }
 
     let metrics = request(
         management_address,
@@ -153,6 +163,17 @@ released_at = "2026-01-01"
     assert!(metrics.contains("\"estimated_saved_bytes\":4"), "{metrics}");
     assert!(metrics.contains("\"cached_bytes\":10"), "{metrics}");
     assert!(metrics.contains("\"disk\""), "{metrics}");
+    // Panel version comes from the crate version, never a hardcoded string.
+    assert!(
+        metrics.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))),
+        "{metrics}"
+    );
+    assert!(metrics.contains("\"internet_download_bps\":"), "{metrics}");
+    assert!(metrics.contains("\"client_serve_bps\":"), "{metrics}");
+    assert!(
+        metrics.contains("\"live_rate_window_seconds\":"),
+        "{metrics}"
+    );
     assert!(metrics.contains("\"app_bytes\""), "{metrics}");
     assert!(
         metrics.contains("\"microsoft_cache_bytes\":10"),

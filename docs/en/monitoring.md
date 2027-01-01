@@ -7,8 +7,9 @@ http://<cache-vm-ip>:8080/
 ```
 
 `/panel` is an alias. The panel is embedded in Cache-Meshy; there is no
-separate web server or frontend build. It refreshes every 5 seconds and has
-Persian/English and dark/light toggles. The JSON API used by the panel is:
+separate web server or frontend build. It auto-refreshes every 1, 2, 5, 10, or 30 seconds (selectable at the
+top, default 5, remembered in the browser) and has Persian/English and
+dark/light toggles. The JSON API used by the panel is:
 
 ```bash
 curl http://<cache-vm-ip>:8080/api/metrics
@@ -17,6 +18,16 @@ curl http://<cache-vm-ip>:8080/status
 ```
 
 ## What the numbers mean
+
+- **Live speeds (top of the panel):** current download speed from the
+  internet and current serving speed to client PCs, measured from
+  in-flight transfers and smoothed over the last few seconds, with a
+  small history graph. A cache HIT or software download counts only as
+  serving; a MISS fill or pass-through counts as both downloading and
+  serving; nightly prefetch counts only as downloading. The API fields
+  are `internet_download_bps`, `client_serve_bps` (bytes/sec), and
+  `live_rate_window_seconds`. The version shown in the panel is the
+  running release version.
 
 - **Active requests:** proxy and management connections being handled now.
   A non-zero proxy count means the cache is in use at this moment.
@@ -42,7 +53,7 @@ curl http://<cache-vm-ip>:8080/status
 - **Top hosts and recent activity:** aggregate host traffic and the latest
   redacted events. Signed query values are never shown.
 
-Cumulative counters, host totals and the latest 200 events are stored in
+Live speeds are session-only. Cumulative counters, host totals and the latest 200 events are stored in
 `metrics_path` (default `/var/lib/cache-meshy/metrics.json`) and survive service
 restarts. Uptime and active-request counts are session-only. Stored cache and
 software totals are read from disk/catalog each time the API is called.
