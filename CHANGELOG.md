@@ -9,6 +9,14 @@ a large piece of work. Version `1.0` is reserved for when the app has
 its full set of complementary capabilities working together; that is
 far off, and the version number is not inflated before then.
 
+## 0.6.1
+
+### Added
+- Log line counter: the panel activity log has a Line column
+  (newest event is line 1; numbers stay attached to their event
+  under result filter and search), and the diagnostic download
+  numbers its observation-log lines.
+
 ## 0.6.0
 
 ### Added

@@ -75,9 +75,10 @@ fn log_tail(path: &Path, lines: usize) -> String {
     if start > 0 {
         out.push_str("(log tail truncated to the last 4 MiB)\n");
     }
-    for line in &tail[skip..] {
-        out.push_str(line);
-        out.push('\n');
+    let shown = &tail[skip..];
+    let width = shown.len().to_string().len();
+    for (index, line) in shown.iter().enumerate() {
+        out.push_str(&format!("{:>width$}: {line}\n", index + 1));
     }
     if out.is_empty() {
         out.push_str("(observation log is empty)\n");
@@ -160,7 +161,8 @@ mod tests {
         assert!(bundle.contains("[REDACTED]"));
         assert!(bundle.contains("== Metrics =="));
         assert!(bundle.contains("== Observation log (last 500 lines) =="));
-        assert!(bundle.contains("\"cache_result\":\"ERROR\""));
+        assert!(bundle.contains("1: {\"cache_result\":\"HIT\"}"));
+        assert!(bundle.contains("2: {\"cache_result\":\"ERROR\"}"));
         assert!(
             !bundle.contains("super-secret-token-value"),
             "token leaked into diagnostics bundle"
